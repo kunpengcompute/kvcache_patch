@@ -1,0 +1,13 @@
+diff --git a/kernels/pac_coder/dec.cpp b/kernels/pac_coder/dec.cpp
+index 2e3aec2c20aff156510f6f0b4a60365476708724..da81dccaf99db88e5438faf3276952ae05529a9f 100644
+--- a/kernels/pac_coder/dec.cpp
++++ b/kernels/pac_coder/dec.cpp
+@@ -240,7 +240,7 @@ __aicore__ inline void PacDecoder::decode(int layer_id, int channel_start_id) {
+     Cast(encs_h, encs, RoundMode::CAST_NONE, bins_per_block);
+ 
+     uint32_t cmp_sz = ceil_32(bins_per_block / 8);
+-    LocalTensor<int8_t> cmp_mask = calcBuf.GetWithOffset<int8_t>(bins_per_block / 8, calc_buf_offset);
++    LocalTensor<uint8_t> cmp_mask = calcBuf.GetWithOffset<uint8_t>(bins_per_block / 8, calc_buf_offset);
+ 
+     // Detect un-encodeable syms - some symbols are un-encodable, to ensure they don't interfere with decode
+     // set their bin boundaries beyond the max supported value of 256
