@@ -1537,23 +1537,61 @@ index 3efd7f77e2b0c4ae44c7fe23bed4d8980516f99c..1f12d388761e7a69b91b94c23aee7b5e
              raise ValueError(
                  f"Unsupported KV cache entry type: {type(layer)} "
 diff --git a/setup.py b/setup.py
-index ec18c13b6a991c340f48699a270f45e44bbb836c..fcf2def96fce033985678ff56c01506c754ee8cd 100644
+index ec18c13b6a991c340f48699a270f45e44bbb836c..d5e061bb6ae1659b69b29621182d8f0995aac081 100644
 --- a/setup.py
 +++ b/setup.py
-@@ -166,6 +166,13 @@ def _get_npu_soc():
+@@ -123,6 +123,18 @@ def _get_ascend_env_path(cann_85_or_later):
+     return env_script_path
+ 
+ 
++def _canonical_soc_version(soc_version: str) -> str:
++    """Return the installed CANN configuration's spelling of a SoC name."""
++    soc_version = soc_version.strip()
++    config_dir = Path(_get_ascend_home_path()) / (
++        f"{platform.machine()}-linux/data/platform_config"
++    )
++    for ini in sorted(config_dir.glob("*.ini")):
++        if ini.is_file() and ini.stem.casefold() == soc_version.casefold():
++            return ini.stem
++    return soc_version
++
++
+ def _get_npu_soc():
+     """
+     Retrieves the NPU SoC version by parsing the output of the npu-smi command.
+@@ -137,6 +149,10 @@ def _get_npu_soc():
+     Raises:
+         RuntimeError: If the npu-smi command fails or the output is malformed.
+     """
++    soc_override = os.getenv("SOC_VERSION", "").strip()
++    if soc_override:
++        return _canonical_soc_version(soc_override)
++
+     # Iterate through common NPU IDs (0-7) to find an available one.
+     for npu_id in [0, 1, 2, 3, 4, 5, 6, 7]:
+         try:
+@@ -166,7 +182,7 @@ def _get_npu_soc():
                          _soc_version = chip_name
                      else:
                          _soc_version = "Ascend" + chip_name
-+                config_dir = Path(_get_ascend_home_path()) / (
-+                    f"{platform.machine()}-linux/data/platform_config"
-+                )
-+                for ini in config_dir.glob("*.ini"):
-+                    if ini.stem.lower() == _soc_version.lower():
-+                        _soc_version = ini.stem
-+                        break
-                 return _soc_version
+-                return _soc_version
++                return _canonical_soc_version(_soc_version)
          except subprocess.CalledProcessError:
              continue
+         except FileNotFoundError as e:
+@@ -177,11 +193,7 @@ def _get_npu_soc():
+ 
+     _soc_version = os.getenv("SOC_VERSION")
+     if _soc_version:
+-        return (
+-            "Ascend" + _soc_version[6:]
+-            if _soc_version.lower().startswith("ascend")
+-            else _soc_version
+-        )
++        return _canonical_soc_version(_soc_version)
+     raise RuntimeError(
+         "No available NPU found, please check npu-smi info or set `SOC_VERSION`"
+     )
 diff --git a/tests/host/test_gdn_mm_bypass.py b/tests/host/test_gdn_mm_bypass.py
 index 01794d9252f244aa573c4b80e99973a4dd2dc8ce..26d7e73112a0314aafb5f1762ce58e226ee26d45 100644
 --- a/tests/host/test_gdn_mm_bypass.py
