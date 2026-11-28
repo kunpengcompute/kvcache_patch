@@ -1,0 +1,1172 @@
+From 4a344b522dd3e0ba7ba89fc0fc6ac5b90138ef25 Mon Sep 17 00:00:00 2001
+From: lsjhw <2593655393@qq.com>
+Date: Sat, 28 Nov 2026 14:27:48 +0800
+Subject: [PATCH 1/1] feat: enable independent RDMA Store for Ascend KV cache
+
+Isolate Store traffic from the P/D engine, validate RDMA and replica configuration, align parameter-direct registrations, and report registration and load failures.
+
+Use scatter for FP8 indexer cache writes and fix the O-projection head exchange for sharded DSA-CP. Include the existing tests and configuration documentation.
+
+Co-authored-by: hhccyyq <a2582121094@163.com>
+Signed-off-by: hhccyyq <a2582121094@163.com>
+Signed-off-by: lsjhw <2593655393@qq.com>
+---
+ .../kv_cache_pool_ascend_store.md             |  77 +++++
+ tests/ut/attention/test_indexer.py            |  40 +++
+ .../test_sfa_o_proj_weight_switch.py          |  39 +++
+ .../ut/distributed/ascend_store/_mock_deps.py |  15 +
+ .../distributed/ascend_store/test_backend.py  |   1 +
+ .../ascend_store/test_kv_transfer.py          |  57 ++++
+ .../ascend_store/test_mooncake_rdma.py        | 283 ++++++++++++++++++
+ .../ascend_store/test_pool_worker.py          |  55 ++++
+ .../attention/context_parallel/sfa_cp.py      |   4 +-
+ vllm_ascend/attention/indexer.py              |   4 +
+ .../ascend_store/backend/mooncake_backend.py  | 195 +++++++++++-
+ .../kv_pool/ascend_store/kv_transfer.py       |   7 +
+ .../kv_pool/ascend_store/pool_worker.py       |  36 ++-
+ 13 files changed, 799 insertions(+), 14 deletions(-)
+ create mode 100644 tests/ut/distributed/ascend_store/test_mooncake_rdma.py
+
+diff --git a/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md b/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md
+index 56a23b442e8fde68489809eae135f87c0aebaad8..e38042e828e2740d8370373552dd688c988e589d 100644
+--- a/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md
++++ b/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md
+@@ -1653,3 +1653,80 @@ Note the following when enabling KV Pool for DSv4. Other historical known issues
+ ### Issue 7: AscendStore KV Pool Known Issues (v0.23.0)
+ 
+ For the v0.23.0 AscendStore KV Pool known issues, see [vllm-ascend issue #12390](https://github.com/vllm-project/vllm-ascend/issues/12390).
++
++### Experimental Mooncake RDMA Store with Ascend P/D
++
++On the `parameter-plane-v0.30.0rc1` feature branch, based on the
++`v0.30.0rc1` tag, Store can use an independent
++RDMA engine while P/D keeps the existing global Ascend engine. Set Store JSON
++`protocol` to `rdma` and `ascend_transfer.mode` to `data_staging` (Host staging)
++or `parameter_direct` (existing UB registration). The installed Mooncake build
++must expose `get_ascend_transfer_capabilities()` API version 1 and the selected
++mode. This integration is pending A5/RDMA/NoF hardware validation.
++
++For parameter-plane transfers, configure the Store JSON as follows (replace
++the example addresses, EID and device with the values for your machine):
++
++```json
++{
++  "protocol": "rdma",
++  "metadata_server": "P2PHANDSHAKE",
++  "master_server_address": "198.51.100.20:50051",
++  "local_hostname": "198.51.100.10",
++  "global_segment_size": "0",
++  "local_buffer_size": "0",
++  "prefer_alloc_in_same_node": false,
++  "replica_num": 1,
++  "nof_replica_num": 0,
++  "ascend_transfer": {"mode": "parameter_direct"},
++  "parameter_plane": {
++    "schema_version": 1,
++    "network": "rdma",
++    "memory_registration": "ub",
++    "strict_route": true,
++    "devices": {
++      "0": {
++        "eid": "0000:0000:0000:0000:0000:0000:0000:0001",
++        "rdma_device": "hrn5_0",
++        "rdma_ip": "192.0.2.10"
++      }
++    }
++  }
++}
++```
++
++Set `MOONCAKE_CONFIG_PATH` to this file for both vLLM-Ascend and Mooncake.
++Add one mapping per physical NPU in `parameter_plane.devices`. Store registers
++the existing KV buffers through `store.register_buffer()`; P/D registers the
++same buffers with its Ascend engine. The Store configuration does not select
++the P/D network route. Mooncake must include the parameter-plane implementation;
++upstream Mooncake without that feature cannot register these buffers.
++
++For staging workers, `local_buffer_size` must be nonzero even when
++`global_segment_size` is zero. Set `local_hostname` to the management address;
++`data_plane.devices` maps physical NPU IDs to `rdma_device` and `rdma_ip`.
++The C++ client resolves the current physical NPU and checks its route. Scheduler
++lookups use RPC-only clients, without a data engine or staging pool.
++
++Use `use_layerwise=false`. Set explicit `replica_num`/`nof_replica_num` to
++`1/0` for memory, `0/1` for NoF, or `1/1` for both. NoF requires
++`prefer_alloc_in_same_node=false`; `enable_ssd_offload` is a different feature
++and is not supported with this mode. Explicit JSON counts take precedence over
++the legacy replica environment overrides. Store skips Ascend QoS environment
++injection, and never registers or closes the P/D global engine.
++
++Backend Put/Get retain synchronous completion. In `parameter_direct` mode,
++they wait for the direct storage transfer; in `data_staging` mode, Put waits
++for D2H and storage I/O, and Get also waits for H2D. Existing compute events,
++save-job tracking, and block reuse fences remain in use.
++
++The rc1 release lacks the newer per-request failure reporting used by the
++original feature branch. This port raises an error on failed or incomplete
++RDMA loads, including multi-group KV. Asynchronous errors are retained by the
++receive thread and raised when the worker polls completion, so failed loads
++are not reported as successful. This can stop the worker; it does not implement
++per-request recovery. Staging pool exhaustion is reported as a resource error;
++a single object cannot exceed the staging capacity.
++
++See Mooncake `docs/source/design/gds-ssd/ascend-staging-examples/` for complete
++memory-pool, NoF-pool, and MultiConnector JSON examples and build requirements.
+diff --git a/tests/ut/attention/test_indexer.py b/tests/ut/attention/test_indexer.py
+index 8763231888566185c1f3e224097d918c35f799ce..6bbfdd596c6c66a0c1bd11b904173fa9e8429d6d 100644
+--- a/tests/ut/attention/test_indexer.py
++++ b/tests/ut/attention/test_indexer.py
+@@ -646,3 +646,43 @@ def test_c4_cache_spec_accounts_for_packed_key_and_mx_scales():
+     )
+     assert spec.real_page_size_bytes == 128 * (64 + 4)
+     assert spec.page_size_bytes == spec.real_page_size_bytes
++
++
++@pytest.mark.parametrize("key_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
++@pytest.mark.parametrize("reshape_enabled", [False, True])
++def test_fp8_cache_write_uses_scatter_and_preserves_bytes(monkeypatch, key_dtype, reshape_enabled):
++    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
++    indexer.enable_sparse_li_c8 = True
++    indexer.enable_sparse_li_c4 = False
++    # Include every byte pattern so the reference covers signed zero and NaNs.
++    key_bytes = torch.arange(256, dtype=torch.uint8).view(2, 128)
++    key = key_bytes.view(key_dtype)
++    scale = torch.tensor([[0.25], [3.5]], dtype=torch.float32)
++    cache_bytes = torch.full((2, 128, 1, 128), 23, dtype=torch.uint8)
++    key_cache = cache_bytes.view(key_dtype)
++    scale_cache = torch.full((2, 128, 1, 1), -1.0, dtype=torch.float32)
++    indexer.k_cache = SimpleNamespace(kv_cache=(key_cache, scale_cache))
++    slots = torch.tensor([1, 129])
++    monkeypatch.setattr(
++        "vllm_ascend.attention.indexer.get_ascend_config",
++        lambda: SimpleNamespace(c8_reshape_optim_enabled=reshape_enabled),
++    )
++
++    def scatter(cache, indices, updates):
++        assert cache.dtype == updates.dtype
++        cache.view(torch.uint8)[indices.flatten()] = updates.view(torch.uint8)
++
++    scatter_op, grouped = Mock(side_effect=scatter), Mock()
++    monkeypatch.setattr("vllm_ascend.attention.indexer.DeviceOperator.scatter_cache", scatter_op)
++    monkeypatch.setattr(torch.ops._C_ascend, "store_kv_block", grouped, raising=False)
++
++    indexer.write_cache(key, scale, slots, SimpleNamespace())
++
++    expected_key = torch.full_like(cache_bytes, 23).view(-1, 128)
++    expected_key[slots] = key_bytes
++    expected_scale = torch.full_like(scale_cache, -1.0).view(-1, 1)
++    expected_scale[slots] = scale
++    assert torch.equal(cache_bytes.view(-1, 128), expected_key)
++    assert torch.equal(scale_cache.view(torch.uint8), expected_scale.view_as(scale_cache).view(torch.uint8))
++    assert scatter_op.call_count == 2
++    grouped.assert_not_called()
+diff --git a/tests/ut/attention/test_sfa_o_proj_weight_switch.py b/tests/ut/attention/test_sfa_o_proj_weight_switch.py
+index 51aa1e43e47e32205593ac09a3d61265df169cb9..625340a9ae7c8e0ed3c824c7aa00a285d0b06d16 100644
+--- a/tests/ut/attention/test_sfa_o_proj_weight_switch.py
++++ b/tests/ut/attention/test_sfa_o_proj_weight_switch.py
+@@ -148,6 +148,45 @@ class TestAscendSFAOProjWeightSwitch(TestBase):
+             torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [3.0, 4.0, 5.0]]),
+         )
+ 
++    def test_kv_consumer_exchanges_attention_heads_before_sharded_o_proj(self):
++        impl = self._make_impl()
++        impl.enable_dsa_cp_full_o_proj = False
++        impl.tp_size = 8
++        impl.num_heads = 16
++        impl.v_head_dim = 128
++        local_width = impl.num_heads * impl.v_head_dim
++        full_width = impl.tp_size * local_width
++        rank = 2
++        # Each rank initially has all heads for a different token.
++        attention = torch.arange(impl.tp_size * full_width, dtype=torch.float32).view(impl.tp_size, full_width)
++        expected_send = attention[rank].view(impl.tp_size, local_width)
++        expected_recv = attention[:, rank * local_width : (rank + 1) * local_width]
++        local_weight = torch.ones(local_width, 3)
++        impl.o_proj = MagicMock(side_effect=lambda x: (x @ local_weight, None))
++        device_group = object()
++
++        def exchange(recv, send, group):
++            self.assertIs(group, device_group)
++            torch.testing.assert_close(send, expected_send)
++            recv.copy_(expected_recv)
++
++        with (
++            patch(
++                "vllm_ascend.attention.context_parallel.sfa_cp.get_tp_group",
++                return_value=SimpleNamespace(device_group=device_group),
++            ),
++            patch("torch.distributed.all_to_all_single", side_effect=exchange) as all_to_all,
++        ):
++            # One token was padding for the CP exchange.
++            output = torch.empty(impl.tp_size - 1, 3)
++            actual = impl._finalize_o_proj(attention[rank : rank + 1], output, gather_full_o_proj=False)
++
++        all_to_all.assert_called_once()
++        impl.o_proj.assert_called_once()
++        self.assertIs(actual, output)
++        torch.testing.assert_close(impl.o_proj.call_args.args[0], expected_recv)
++        torch.testing.assert_close(actual, (expected_recv @ local_weight)[: output.shape[0]])
++
+     def test_prepare_native_hidden_states_slices_replicated_token_state(self):
+         impl = self._make_impl()
+         hidden_states = torch.arange(24).reshape(6, 4)
+diff --git a/tests/ut/distributed/ascend_store/_mock_deps.py b/tests/ut/distributed/ascend_store/_mock_deps.py
+index 90ef4232be264feddea89867bc128ba72a1b32c7..8f7be6820c4e4eb4058debf9b0e4e9532e655fa7 100644
+--- a/tests/ut/distributed/ascend_store/_mock_deps.py
++++ b/tests/ut/distributed/ascend_store/_mock_deps.py
+@@ -44,7 +44,11 @@ if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
+     _torch.bool = "bool"  # type: ignore[attr-defined]
+     _torch.float16 = "float16"  # type: ignore[attr-defined]
+     _torch.float32 = "float32"  # type: ignore[attr-defined]
++    _torch.int8 = "int8"  # type: ignore[attr-defined]
++    _torch.uint8 = "uint8"  # type: ignore[attr-defined]
++    _torch.dtype = str  # type: ignore[attr-defined]
+     _torch.zeros = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
++    _torch.empty = MagicMock()  # type: ignore[attr-defined]
+     _torch.sum = MagicMock(return_value=0)  # type: ignore[attr-defined]
+     _torch.device = MagicMock()  # type: ignore[attr-defined]
+     _torch.distributed = MagicMock()  # type: ignore[attr-defined]
+@@ -92,6 +96,7 @@ _vllm_mock_modules = [
+     "vllm.utils",
+     "vllm.utils.hashing",
+     "vllm.utils.math_utils",
++    "vllm.utils.torch_utils",
+     "vllm.utils.network_utils",
+     "vllm.v1",
+     "vllm.v1.attention",
+@@ -120,6 +125,11 @@ if _MOCK_VLLM_DEPS:
+ if _MOCK_VLLM_DEPS:
+     sys.modules["vllm.utils.math_utils"].cdiv = lambda a, b: -(-a // b)  # type: ignore[attr-defined]
+     sys.modules["vllm.logger"].logger = logging.getLogger("vllm")  # type: ignore[attr-defined]
++    sys.modules["vllm.utils.torch_utils"].get_dtype_size = lambda dtype: {  # type: ignore[attr-defined]
++        "int8": 1,
++        "float16": 2,
++        "float32": 4,
++    }[dtype]
+ 
+ _base_mod: Any = (
+     sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.base"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
+@@ -381,6 +391,11 @@ _kv_interface_mod: Any = sys.modules["vllm.v1.kv_cache_interface"] if _MOCK_VLLM
+ _kv_interface_mod.KVCacheSpec = _FakeKVCacheSpec  # type: ignore[attr-defined]
+ _kv_interface_mod.AttentionSpec = _FakeAttentionSpec  # type: ignore[attr-defined]
+ _kv_interface_mod.FullAttentionSpec = _FakeFullAttentionSpec  # type: ignore[attr-defined]
++_kv_interface_mod.MLAAttentionSpec = _FakeFullAttentionSpec  # type: ignore[attr-defined]
++_kv_interface_mod.SlidingWindowMLASpec = _FakeSlidingWindowSpec  # type: ignore[attr-defined]
++_kv_interface_mod.CircularBufferSpec = type(  # type: ignore[attr-defined]
++    "CircularBufferSpec", (_FakeKVCacheSpec,), {"prefix_cacheable": False}
++)
+ _kv_interface_mod.SlidingWindowSpec = _FakeSlidingWindowSpec  # type: ignore[attr-defined]
+ _kv_interface_mod.MambaSpec = _FakeMambaSpec  # type: ignore[attr-defined]
+ _kv_interface_mod.UniformTypeKVCacheSpecs = _FakeUniformTypeKVCacheSpecs  # type: ignore[attr-defined]
+diff --git a/tests/ut/distributed/ascend_store/test_backend.py b/tests/ut/distributed/ascend_store/test_backend.py
+index b6d5a3d8932eb6648d4e224202913a7ab7ac7ae5..b5a763f63ce6685329b2d773d53d472ec9fdbfff 100644
+--- a/tests/ut/distributed/ascend_store/test_backend.py
++++ b/tests/ut/distributed/ascend_store/test_backend.py
+@@ -651,6 +651,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
+         b._use_store_independent_te = True
+         b._contribute_memory = True
+         b.config = SimpleNamespace(
++            local_hostname=None,
+             metadata_server="P2PHANDSHAKE",
+             global_segment_size=1024,
+             local_buffer_size=2048,
+diff --git a/tests/ut/distributed/ascend_store/test_kv_transfer.py b/tests/ut/distributed/ascend_store/test_kv_transfer.py
+index f4f9e570dec366c42da4f32e3a9953686c484fff..6f3bf6cc5fac2dd313084e71ac9ae824ace6daad 100644
+--- a/tests/ut/distributed/ascend_store/test_kv_transfer.py
++++ b/tests/ut/distributed/ascend_store/test_kv_transfer.py
+@@ -843,6 +843,63 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
+         keys, _, _ = store.get_calls[0]
+         self.assertEqual(len(keys), 1)
+ 
++    def test_rdma_store_load_failure_raises_for_single_and_hybrid_requests(self):
++        for hybrid in (False, True):
++            for result in (None, [], [-700]):
++                with self.subTest(hybrid=hybrid, result=result):
++                    store = FakeStore()
++                    store.fail_request_on_load_error = True
++                    store.get = lambda *args, result=result: result
++                    t = KVCacheStoreRecvingThread(
++                        m_store=store,
++                        token_database=FakeTokenDatabase(),
++                        block_size=16,
++                        tp_rank=0,
++                        dcp_size=1,
++                        ready_event=threading.Event(),
++                        invalid_block_ids=set(),
++                        invalid_block_ids_lock=threading.Lock(),
++                    )
++                    req = ReqMeta(
++                        req_id="rdma-failed",
++                        token_len_chunk=16,
++                        block_ids=[7],
++                        block_hashes=[b"h0"],
++                        load_spec=LoadSpec(0, 16, True, token_len=16),
++                    )
++                    if hybrid:
++                        req.block_ids_by_group = [[7], [8]]
++                    t.request_queue.put(req)
++                    with self.assertRaisesRegex(RuntimeError, "RDMA Store load failed"):
++                        t._handle_request(req)
++                    self.assertFalse(req.can_save)
++                    self.assertNotIn(req.req_id, t.get_and_clear_finished_requests())
++                    self.assertEqual(t.request_queue.unfinished_tasks, 0)
++
++    def test_rdma_store_async_failure_is_retained_by_thread(self):
++        store = FakeStore()
++        store.fail_request_on_load_error = True
++        store.get = lambda *args: [-700]
++        thread = KVCacheStoreRecvingThread(
++            m_store=store,
++            token_database=FakeTokenDatabase(),
++            block_size=16,
++            tp_rank=0,
++            ready_event=threading.Event(),
++        )
++        request = ReqMeta(
++            req_id="rdma-failed",
++            token_len_chunk=16,
++            block_ids=[7],
++            block_hashes=[b"h0"],
++            load_spec=LoadSpec(0, 16, True, token_len=16),
++        )
++        thread.request_queue.put(request)
++        thread.run()
++        with self.assertRaisesRegex(RuntimeError, "failed during asynchronous transfer"):
++            thread.raise_if_failed()
++        self.assertNotIn(request.req_id, thread.get_and_clear_finished_requests())
++
+ 
+ class TestLayerBatchBuilder(unittest.TestCase):
+     def _make_builder(self):
+diff --git a/tests/ut/distributed/ascend_store/test_mooncake_rdma.py b/tests/ut/distributed/ascend_store/test_mooncake_rdma.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca8c97d99532d862a4de8f19dfae5ab08204b0c2
+--- /dev/null
++++ b/tests/ut/distributed/ascend_store/test_mooncake_rdma.py
+@@ -0,0 +1,283 @@
++"""Ascend Store configuration and isolation; no NPU/RDMA hardware required."""
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import MagicMock, patch
++
++import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
++from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend as module
++
++
++def config():
++    return {
++        "protocol": "rdma",
++        "metadata_server": "P2PHANDSHAKE",
++        "master_server_address": "127.0.0.1:50051",
++        "global_segment_size": "0",
++        "local_buffer_size": "1GB",
++        "local_hostname": "198.51.100.10",
++        "prefer_alloc_in_same_node": False,
++        "ascend_transfer": {"mode": "data_staging"},
++        "data_plane": {
++            "schema_version": 1,
++            "network": "rdma",
++            "strict_route": True,
++            "devices": {"0": {"rdma_device": "data_0", "rdma_ip": "192.0.2.10"}},
++        },
++    }
++
++
++def parse(value):
++    with tempfile.TemporaryDirectory() as directory:
++        path = Path(directory) / "mooncake.json"
++        path.write_text(json.dumps(value))
++        return module.MooncakeStoreConfig.from_file(str(path))
++
++
++class TestRegistrationDiagnostics(unittest.TestCase):
++    def test_acl_range_diagnostics(self):
++        for rc, capacity, expected_in_range in ((0, 8192, True), (0, 4095, False), (123, 0, None)):
++            with self.subTest(rc=rc, capacity=capacity):
++                acl = MagicMock()
++
++                def get_range(pointer, base, size):
++                    self.assertEqual(pointer.value, 0x200000)
++                    base._obj.value = 0x200000
++                    size._obj.value = capacity
++                    return rc
++
++                def get_device(device):
++                    device._obj.value = 2
++                    return 0
++
++                acl.aclrtMemGetAddressRange.side_effect = get_range
++                acl.aclrtGetDevice.side_effect = get_device
++                with (
++                    patch.object(module.os, "RTLD_NOLOAD", 4, create=True),
++                    patch.object(module.ctypes, "CDLL", return_value=acl) as load,
++                ):
++                    details = module._ascend_registration_diagnostics(0x200000, 4096)
++
++                load.assert_called_once_with("libascendcl.so", mode=4)
++                self.assertEqual(details["acl_range_rc"], rc)
++                self.assertEqual(details.get("within_acl_range"), expected_in_range)
++                self.assertEqual(details["acl_current_device"], 2)
++
++    def test_acl_unavailable_preserves_diagnostic_failure(self):
++        with (
++            patch.object(module.os, "RTLD_NOLOAD", 4, create=True),
++            patch.object(module.ctypes, "CDLL", side_effect=OSError("runtime not loaded")),
++        ):
++            details = module._ascend_registration_diagnostics(0x200000, 4096)
++        self.assertEqual(details, {"diagnostic_error": "runtime not loaded"})
++
++
++class TestRdmaConfig(unittest.TestCase):
++    def test_staging_and_management_address(self):
++        parsed = parse(config())
++        self.assertEqual(parsed.ascend_transfer_mode, "data_staging")
++        self.assertEqual(parsed.protocol, "rdma")
++        self.assertEqual(parsed.local_buffer_size, 1024**3)
++        self.assertEqual(parsed.global_segment_size, 0)
++        self.assertEqual(parsed.local_hostname, "198.51.100.10")
++
++    def test_only_selected_plane_is_checked(self):
++        value = config()
++        value["parameter_plane"] = "inactive"
++        self.assertEqual(parse(value).ascend_transfer_mode, "data_staging")
++
++    def test_legacy_parameter_plane(self):
++        value = config()
++        value.pop("ascend_transfer")
++        value["parameter_plane"] = value.pop("data_plane")
++        value["parameter_plane"]["memory_registration"] = "ub"
++        self.assertEqual(parse(value).ascend_transfer_mode, "parameter_direct")
++
++    def test_invalid_active_config_fails(self):
++        for key, replacement in (
++            ("ascend_transfer", {"mode": "auto"}),
++            ("data_plane", None),
++            ("protocol", "ascend"),
++            ("local_hostname", ""),
++        ):
++            value = config()
++            value[key] = replacement
++            with self.subTest(key=key), self.assertRaises(ValueError):
++                parse(value)
++        value = config()
++        value.pop("ascend_transfer")
++        with self.assertRaises(ValueError):
++            parse(value)
++
++    def test_schema_types_and_strict_route(self):
++        for field, value in (
++            ("schema_version", True),
++            ("schema_version", "1"),
++            ("schema_version", 2),
++            ("strict_route", False),
++            ("strict_route", "true"),
++            ("network", "tcp"),
++        ):
++            root = config()
++            root["data_plane"][field] = value
++            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
++                parse(root)
++
++    def test_replica_counts_keep_explicit_default(self):
++        for memory, nof in ((1, 0), (0, 1), (1, 1)):
++            value = config()
++            value.update(replica_num=memory, nof_replica_num=nof)
++            parsed = parse(value)
++            self.assertTrue(parsed.replica_counts_explicit)
++            self.assertEqual((parsed.replica_num, parsed.nof_replica_num), (memory, nof))
++        self.assertFalse(parse(config()).replica_counts_explicit)
++
++    def test_invalid_replicas_and_nof_local_preference(self):
++        for memory, nof in ((0, 0), (-1, 1), (True, 0), (1, "1"), (None, 1)):
++            value = config()
++            value.update(replica_num=memory, nof_replica_num=nof)
++            with self.subTest(memory=memory, nof=nof), self.assertRaises(ValueError):
++                parse(value)
++        value = config()
++        value.update(replica_num=0, nof_replica_num=1, prefer_alloc_in_same_node=True)
++        with self.assertRaises(ValueError):
++            parse(value)
++
++
++class TestRdmaBackend(unittest.TestCase):
++    def make_backend(self, value=None, contribute=True, capabilities=None, extra=None):
++        parsed = parse(value or config())
++        store = MagicMock()
++        store.setup.return_value = 0
++        store.get_hostname.return_value = "198.51.100.10:12500"
++        store.register_buffer.return_value = 0
++        store.get_ascend_transfer_capabilities.return_value = (
++            {"api_version": 1, "data_staging": True, "parameter_direct": True} if capabilities is None else capabilities
++        )
++        with (
++            patch.object(module.MooncakeStoreConfig, "load_from_env", return_value=parsed),
++            patch("mooncake.store.MooncakeDistributedStore", return_value=store, create=True),
++            patch.object(module, "global_te") as pd,
++            patch.object(module.torch.npu, "current_device", return_value=0),
++        ):
++            backend = module.MooncakeBackend(MagicMock(), contribute_memory=contribute, extra_config=extra)
++            pd.get_transfer_engine.assert_not_called()
++            pd.register_buffer.assert_not_called()
++        return backend, store
++
++    def test_storage_has_independent_engine_and_nonzero_local_buffer(self):
++        backend, store = self.make_backend()
++        kwargs = store.setup.call_args.kwargs
++        self.assertEqual(kwargs["protocol"], "rdma")
++        self.assertNotIn("engine", kwargs)
++        self.assertEqual(kwargs["local_buffer_size"], 1024**3)
++        self.assertEqual(kwargs["global_segment_size"], 0)
++        self.assertEqual(kwargs["local_hostname"], "198.51.100.10")
++        self.assertTrue(backend._use_store_independent_te)
++        self.assertFalse(backend.requires_4k_kv_registration)
++        self.assertEqual(backend.local_seg, "198.51.100.10:12500")
++
++    def test_parameter_direct_uses_store_registration_without_staging_pool(self):
++        root = config()
++        root["ascend_transfer"] = {"mode": "parameter_direct"}
++        root["parameter_plane"] = root.pop("data_plane")
++        root["parameter_plane"]["memory_registration"] = "ub"
++        root["parameter_plane"]["devices"]["0"]["eid"] = "0000:0000:0000:0000:0000:0000:0000:0001"
++        root["local_buffer_size"] = 0
++        root.update(replica_num=0, nof_replica_num=1)
++        caps = {"api_version": 1, "parameter_direct": True, "nof": True}
++        backend, store = self.make_backend(root, capabilities=caps)
++        self.assertEqual(backend.config.ascend_transfer_mode, "parameter_direct")
++        self.assertTrue(backend.requires_4k_kv_registration)
++        self.assertEqual(store.setup.call_args.kwargs["protocol"], "rdma")
++        self.assertEqual(store.setup.call_args.kwargs["local_buffer_size"], 0)
++        with patch.object(module, "global_te") as pd:
++            backend.register_buffer([1234], [8192])
++            store.register_buffer.assert_called_once_with(1234, 8192)
++            pd.register_buffer.assert_not_called()
++        store.batch_get_into_multi_buffers.return_value = [8192]
++        self.assertEqual(backend.get(["key"], [[1234]], [[8192]]), [0])
++
++    def test_scheduler_only_queries_master(self):
++        root = config()
++        root["local_buffer_size"] = 0
++        _, store = self.make_backend(root, contribute=False)
++        kwargs = store.setup.call_args.kwargs
++        self.assertEqual(kwargs["protocol"], "rpc_only")
++        self.assertEqual(kwargs["local_buffer_size"], 0)
++        self.assertEqual(kwargs["global_segment_size"], 0)
++        self.assertEqual(kwargs["rdma_devices"], "")
++        self.assertNotIn("engine", kwargs)
++
++    def test_missing_build_support_is_rejected(self):
++        for caps in ({}, {"api_version": 1, "data_staging": False}, {"api_version": 2, "data_staging": True}):
++            with self.subTest(caps=caps), self.assertRaisesRegex(RuntimeError, "lacks Ascend Store"):
++                self.make_backend(capabilities=caps)
++
++    def test_nof_replicas_require_nof_build_support(self):
++        root = config()
++        root.update(replica_num=0, nof_replica_num=1)
++        with self.assertRaisesRegex(RuntimeError, "USE_NOF"):
++            self.make_backend(root)
++        caps = {"api_version": 1, "data_staging": True, "nof": True}
++        _, store = self.make_backend(root, capabilities=caps)
++        store.setup.assert_called_once()
++
++    def test_worker_zero_pool_and_layerwise_rejected(self):
++        root = config()
++        root["local_buffer_size"] = 0
++        with self.assertRaisesRegex(ValueError, "local_buffer_size"):
++            self.make_backend(root)
++        with self.assertRaisesRegex(ValueError, "use_layerwise=false"):
++            self.make_backend(extra={"use_layerwise": True})
++        backend, _ = self.make_backend()
++        with self.assertRaisesRegex(RuntimeError, "use_layerwise=false"):
++            backend.validate_layerwise_support()
++
++    def test_rdma_does_not_modify_pd_qos_or_fabric_setting(self):
++        with patch.dict(
++            module.os.environ, {"ASCEND_GLOBAL_RESOURCE_CONFIG": "PD-owned-config", "ASCEND_ENABLE_USE_FABRIC_MEM": "1"}
++        ):
++            backend, store = self.make_backend(extra={"qos_priority": 999})
++            self.assertEqual(module.os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"], "PD-owned-config")
++            self.assertFalse(backend._use_fabric_mem)
++            self.assertEqual(store.setup.call_args.kwargs["protocol"], "rdma")
++
++    def test_hbm_registration_only_uses_store(self):
++        backend, store = self.make_backend()
++        with patch.object(module, "global_te") as pd:
++            backend.register_buffer([1234], [8192])
++            store.register_buffer.assert_called_once_with(1234, 8192)
++            pd.register_buffer.assert_not_called()
++        store.register_buffer.return_value = -600
++        with patch.object(module, "_ascend_registration_diagnostics", return_value={"acl_range_rc": 123}):
++            with self.assertRaisesRegex(RuntimeError, "register_buffer failed") as error:
++                backend.register_buffer([1234], [8192])
++        self.assertIn("acl_range_rc': 123", str(error.exception))
++        self.assertIn("store_module=", str(error.exception))
++        with self.assertRaises(ValueError):
++            backend.register_buffer([1234], [])
++
++    def test_replica_config_explicitness_is_forwarded(self):
++        root = config()
++        root.update(replica_num=1, nof_replica_num=0)
++        backend, _ = self.make_backend(root)
++        result = MagicMock()
++        with patch.object(module, "ReplicateConfig", return_value=result):
++            self.assertIs(backend._build_replicate_config(), result)
++        self.assertEqual(result.replica_num, 1)
++        self.assertEqual(result.nof_replica_num, 0)
++        self.assertTrue(result.replica_counts_explicit)
++
++    def test_short_or_failed_load_is_not_a_success(self):
++        backend, store = self.make_backend()
++        for value in (None, [], [-1, 0]):
++            store.batch_get_into_multi_buffers.return_value = value
++            result = backend.get(["key"], [[1234]], [[64]])
++            self.assertIsNone(result)
++        store.batch_get_into_multi_buffers.return_value = [-700]
++        self.assertEqual(backend.get(["key"], [[1234]], [[64]]), [-700])
++        store.batch_put_from_multi_buffers.return_value = []
++        self.assertFalse(backend.put(["key"], [[1234]], [[64]]))
+diff --git a/tests/ut/distributed/ascend_store/test_pool_worker.py b/tests/ut/distributed/ascend_store/test_pool_worker.py
+index 2c8c314e644884a7a9e46d0134c0be474163c69a..d312afc74c29a43207225d2b2beb22aaf7b13aca 100644
+--- a/tests/ut/distributed/ascend_store/test_pool_worker.py
++++ b/tests/ut/distributed/ascend_store/test_pool_worker.py
+@@ -1143,6 +1143,33 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
+         self.assertEqual(len(worker.group_kv_caches_base_addr[0]), 2)
+         worker.m_store.register_buffer.assert_called_once()
+ 
++    def test_parameter_direct_pads_shared_storage_registration(self):
++        worker = self._make_worker()
++        worker.m_store.requires_4k_kv_registration = True
++        worker._transfer_threads_started = True
++        alignment = 4 * 1024
++        backing = torch.empty(2 * alignment, dtype=torch.uint8)
++        offset = -backing.data_ptr() % alignment
++        first = backing[offset : offset + 1024].view(4, 256)
++        second = backing[offset + 2048 : offset + 3072].view(4, 256)
++
++        worker.register_kv_caches({"layer.0": (first, second)})
++
++        worker.m_store.register_buffer.assert_called_once_with([first.data_ptr()], [alignment])
++        self.assertEqual(worker.group_kv_caches_base_addr[0], [first.data_ptr(), second.data_ptr()])
++        self.assertEqual(worker.group_block_len[0], [256, 256])
++        self.assertEqual(worker.group_block_stride[0], [256, 256])
++
++    def test_parameter_direct_rejects_padding_past_storage_end(self):
++        worker = self._make_worker()
++        worker.m_store.requires_4k_kv_registration = True
++        cache = torch.empty((4, 256), dtype=torch.uint8)
++
++        with self.assertRaisesRegex(RuntimeError, "aligned_length=4096, .*missing_tail_bytes=3072"):
++            worker.register_kv_caches({"layer.0": cache})
++
++        worker.m_store.register_buffer.assert_not_called()
++
+     def test_register_nope_cache_skips_empty_rope_view(self):
+         # A NoPE RoPE view is empty but retains its parent's backing storage.
+         # Registering its null data_ptr would corrupt the aligned region start.
+@@ -1230,6 +1257,34 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
+         self.assertEqual(stats.data["load_get_keys"], 1)
+         self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
+ 
++    def test_rdma_store_sync_load_failure_raises_before_computation(self):
++        for result in (None, [], [-700]):
++            with self.subTest(result=result):
++                worker = self._make_worker(extra_config={"load_async": False})
++                worker.m_store.fail_request_on_load_error = True
++                worker.m_store.get.return_value = result
++                worker.token_database.set_group_buffers({0: [1000]}, {0: [160]})
++                req = ReqMeta(
++                    req_id="rdma-failed",
++                    token_len_chunk=16,
++                    block_ids=[7],
++                    block_hashes=["h0"],
++                    load_spec=LoadSpec(0, 16, True, token_len=16),
++                )
++                meta = AscendConnectorMetadata(set(), set())
++                meta.add_request(req)
++                with self.assertRaisesRegex(RuntimeError, "RDMA Store load failed"):
++                    worker.start_load_kv(meta)
++                self.assertFalse(req.can_save)
++
++    def test_rdma_store_async_failure_is_reported_when_polling_completion(self):
++        worker = self._make_worker(extra_config={"load_async": True})
++        worker.m_store.fail_request_on_load_error = True
++        worker.kv_recv_thread = MagicMock()
++        worker.kv_recv_thread.raise_if_failed.side_effect = RuntimeError("asynchronous transfer failed")
++        with self.assertRaisesRegex(RuntimeError, "asynchronous transfer failed"):
++            worker.get_finished(set(), AscendConnectorMetadata(set()))
++
+     @patch(
+         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread.start",
+         autospec=True,
+diff --git a/vllm_ascend/attention/context_parallel/sfa_cp.py b/vllm_ascend/attention/context_parallel/sfa_cp.py
+index 4654ef647954605a5c02bf86dd49f2ca8405f8db..f58c3b3f67bbcef3da994247888a640dd87551ba 100644
+--- a/vllm_ascend/attention/context_parallel/sfa_cp.py
++++ b/vllm_ascend/attention/context_parallel/sfa_cp.py
+@@ -815,7 +815,7 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
+         output,
+         gather_full_o_proj,
+     ):
+-        if not self.enable_dsa_cp_full_o_proj:
++        if self.tp_size == 1:
+             return super()._finalize_o_proj(
+                 attn_output,
+                 output,
+@@ -845,6 +845,8 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
+                     output[...] = full_output[: output.shape[0]]
+             return output
+ 
++        # DSA-CP produces all heads for local tokens even on a KV consumer.
++        # Exchange head shards for token shards before using the local O-proj weight.
+         send = (
+             attn_output.view(-1, self.tp_size, self.num_heads * self.v_head_dim)
+             .permute(1, 0, 2)
+diff --git a/vllm_ascend/attention/indexer.py b/vllm_ascend/attention/indexer.py
+index bd227cf388f4e987fe145831dde21179cdaac7eb..2c7ef40f2bf8eb521a580c57d31c273c192607f8 100644
+--- a/vllm_ascend/attention/indexer.py
++++ b/vllm_ascend/attention/indexer.py
+@@ -281,6 +281,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
+         """
+         indexer_k_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+         use_reshape_optim = self._use_c8_reshape_optim()
++        # StoreKVBlock declares INT8/FP16/BF16 only. FP8 keys and their FP32
++        # scales use the existing scatter path, which accepts both dtypes.
++        if k_li.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
++            use_reshape_optim = False
+         # float4_e2m1fn_x2 / float8_e8m0fnu are not supported by the scatter /
+         # store_kv_block kernels; view as uint8 (same 1-byte layout) for the
+         # cache write.
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d894e47039e 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
+@@ -1,7 +1,9 @@
+ # Standard
++import ctypes
+ import functools
+ import json
+ import os
++import sys
+ import threading
+ from dataclasses import dataclass
+ from typing import Any
+@@ -43,6 +45,36 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
+ _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+ 
+ 
++def _ascend_registration_diagnostics(ptr: int, length: int) -> dict[str, Any]:
++    """Query the loaded ACL runtime after registration fails."""
++    try:
++        # Reuse the loaded runtime so diagnostics cannot select another CANN.
++        acl = ctypes.CDLL("libascendcl.so", mode=os.RTLD_NOLOAD)
++        get_range = acl.aclrtMemGetAddressRange
++        get_range.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
++        get_range.restype = ctypes.c_int
++        base = ctypes.c_void_p()
++        capacity = ctypes.c_size_t()
++        rc = get_range(ctypes.c_void_p(ptr), ctypes.byref(base), ctypes.byref(capacity))
++        details: dict[str, Any] = {"acl_range_rc": rc}
++        if rc == 0:
++            start = base.value or 0
++            details.update(
++                acl_base=hex(start),
++                acl_capacity=capacity.value,
++                within_acl_range=start <= ptr and length <= capacity.value and ptr - start <= capacity.value - length,
++            )
++        get_device = acl.aclrtGetDevice
++        get_device.argtypes = [ctypes.POINTER(ctypes.c_int32)]
++        get_device.restype = ctypes.c_int
++        device = ctypes.c_int32(-1)
++        details["acl_get_device_rc"] = get_device(ctypes.byref(device))
++        details["acl_current_device"] = device.value
++        return details
++    except (AttributeError, OSError) as error:
++        return {"diagnostic_error": str(error)}
++
++
+ def _emit_whole_key_debug_event(direction: str, key_count: int) -> None:
+     try:
+         if not envs.VLLM_ASCEND_KVPOOL_RANGE_DEBUG:
+@@ -191,19 +223,35 @@ class MooncakeBackend(Backend):
+     ):
+         self.parallel_config = parallel_config
+         self.config = MooncakeStoreConfig.load_from_env()
+-        if self.config.protocol != "ascend":
++        if self.config.protocol not in ("ascend", "rdma"):
+             raise NotImplementedError(f"MooncakeBackend does not support protocol {self.config.protocol!r}.")
+-        _inject_store_qos(extra_config)
+-        _validate_store_qos()
++        if self.config.protocol == "rdma":
++            if self.config.ascend_transfer_mode is None:
++                raise ValueError("RDMA Store with NPU KV Cache requires parameter_direct or data_staging configuration")
++            if (
++                contribute_memory
++                and self.config.ascend_transfer_mode == "data_staging"
++                and self.config.local_buffer_size <= 0
++            ):
++                raise ValueError("data_staging worker requires local_buffer_size > 0")
++            if extra_config and extra_config.get("use_layerwise", False):
++                raise ValueError("Ascend RDMA Store currently requires use_layerwise=false")
++        else:
++            _inject_store_qos(extra_config)
++            _validate_store_qos()
+         self.device_id = torch.npu.current_device()
+ 
+         self.store: Any | None = None
+         self.local_seg: str | None = None
+-        self._use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
++        self._use_fabric_mem = (
++            self.config.protocol == "ascend" and os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
++        )
+         # ASCEND_GLOBAL_RESOURCE_CONFIG: dual-protocol / RoCE Store path where the store
+         # operates independently of the global transfer engine; setup goes through store
+         # and buffers are registered via store.register_buffer() instead of global_te.
+-        self._use_store_independent_te = bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
++        self._use_store_independent_te = self.config.protocol == "rdma" or (
++            bool(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG")) and not self._use_fabric_mem
++        )
+         self._lazy_init = lazy_init and self._use_fabric_mem
+         self._contribute_memory = contribute_memory
+         self._store_initialized = False
+@@ -237,7 +285,21 @@ class MooncakeBackend(Backend):
+ 
+         self.set_device()
+         store = MooncakeDistributedStore()
+-        local_hostname = get_ip()
++        local_hostname = self.config.local_hostname if self.config.local_hostname is not None else get_ip()
++        if self.config.protocol == "rdma":
++            capability = getattr(store, "get_ascend_transfer_capabilities", None)
++            caps = capability() if callable(capability) else None
++            if (
++                not isinstance(caps, dict)
++                or caps.get("api_version") != 1
++                or caps.get(self.config.ascend_transfer_mode) is not True
++            ):
++                raise RuntimeError(
++                    f"Installed Mooncake lacks Ascend Store {self.config.ascend_transfer_mode} support; "
++                    "build this feature branch with the corresponding Ascend option"
++                )
++            if self.config.nof_replica_num and caps.get("nof") is not True:
++                raise RuntimeError("NoF replica configuration requires Mooncake built with USE_NOF")
+         # Scheduler-only clients must not register SSD storage with Mooncake,
+         # which would inflate the active client count and reported SSD usage.
+         ssd_kwargs = _ssd_setup_kwargs(self.config) if self._contribute_memory else {}
+@@ -260,7 +322,19 @@ class MooncakeBackend(Backend):
+         # and only can be used for 800 I/T A3 series.
+         # Required supporting hardware versions are as follows:
+         # ASCEND_GLOBAL_RESOURCE_CONFIG takes the same store-independent-TE setup path as fabric-mem.
+-        if not self._use_fabric_mem and not self._use_store_independent_te:
++        if self.config.protocol == "rdma":
++            self.local_seg = local_hostname
++            ret = store.setup(
++                local_hostname=local_hostname,
++                metadata_server=self.config.metadata_server,
++                global_segment_size=self.config.global_segment_size if self._contribute_memory else 0,
++                local_buffer_size=self.config.local_buffer_size if self._contribute_memory else 0,
++                protocol="rdma" if self._contribute_memory else "rpc_only",
++                rdma_devices=self.config.device_name if self._contribute_memory else "",
++                master_server_addr=self.config.master_server_address,
++                **setup_kwargs,
++            )
++        elif not self._use_fabric_mem and not self._use_store_independent_te:
+             transfer_engine = global_te.get_transfer_engine(local_hostname, device_name=None)
+             self.local_seg = local_hostname + ":" + str(transfer_engine.get_rpc_port())
+             ret = store.setup(
+@@ -295,6 +369,8 @@ class MooncakeBackend(Backend):
+                 self.config.metadata_server,
+             )
+             raise RuntimeError(msg)
++        if self.config.protocol == "rdma" and self._contribute_memory:
++            self.local_seg = store.get_hostname()
+         if ssd_kwargs:
+             logger.info(
+                 "Mooncake SSD offload enabled (Mode A): path=%s",
+@@ -311,12 +387,28 @@ class MooncakeBackend(Backend):
+     def set_device(self):
+         torch.npu.set_device(self.device_id)
+ 
++    @property
++    def requires_4k_kv_registration(self) -> bool:
++        return self.config.ascend_transfer_mode == "parameter_direct"
++
+     def register_buffer(self, ptrs: list[int], lengths: list[int]):
++        if len(ptrs) != len(lengths):
++            raise ValueError("register_buffer ptrs and lengths must have the same size")
+         if self._use_store_independent_te:
+             assert self.store is not None
+             for ptr, length in zip(ptrs, lengths):
+                 ret = self.store.register_buffer(ptr, length)
+                 if ret != 0:
++                    if self.config.protocol == "rdma":
++                        store_module = sys.modules.get(type(self.store).__module__)
++                        raise RuntimeError(
++                            f"Store register_buffer failed: ptr={ptr}, length={length}, ret={ret}, "
++                            f"addr={ptr:#x}, length_mod_4096={length % 4096}, "
++                            f"logical_npu={self.device_id}, mode={self.config.ascend_transfer_mode}, "
++                            f"python={sys.executable}, "
++                            f"store_module={getattr(store_module, '__file__', '<unknown>')}, "
++                            f"acl_diagnostics={_ascend_registration_diagnostics(ptr, length)}"
++                        )
+                     logger.error(
+                         "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
+                         ptr,
+@@ -328,6 +420,10 @@ class MooncakeBackend(Backend):
+             global_te.get_transfer_engine(local_hostname, device_name=None)
+             global_te.register_buffer(ptrs, lengths)
+ 
++    @property
++    def fail_request_on_load_error(self) -> bool:
++        return self.config.protocol == "rdma"
++
+     def exists(self, keys: list[str]) -> list[int]:
+         if self._lazy_init and not self._store_initialized:
+             logger.debug(
+@@ -350,10 +446,18 @@ class MooncakeBackend(Backend):
+         if self.config.preferred_segment:
+             config.preferred_segment = self.local_seg
+         config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
++        if self.config.replica_counts_explicit:
++            if not hasattr(config, "replica_counts_explicit"):
++                raise RuntimeError("Installed Mooncake lacks explicit replica configuration support")
++            config.replica_num = self.config.replica_num if self.config.replica_num is not None else 1
++            config.nof_replica_num = self.config.nof_replica_num if self.config.nof_replica_num is not None else 0
++            config.replica_counts_explicit = True
+         return config
+ 
+     def validate_layerwise_support(self) -> None:
+         """Fail before serving traffic when the installed client is too old."""
++        if self.config.protocol == "rdma":
++            raise RuntimeError("Ascend RDMA Store currently requires use_layerwise=false")
+         self.ensure_initialized()
+         missing_methods = [
+             method_name
+@@ -440,7 +544,11 @@ class MooncakeBackend(Backend):
+         try:
+             config = self._build_replicate_config()
+             _emit_whole_key_debug_event("put", len(keys))
+-            res = self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config)
++            res = require_aligned_batch_results(
++                "batch_put_from_multi_buffers",
++                keys,
++                self.store.batch_put_from_multi_buffers(keys, addrs, sizes, config),
++            )
+             failed_codes = [int(value) for value in res if value < 0]
+             failed_count = len(failed_codes)
+             if failed_count:
+@@ -485,7 +593,7 @@ class MooncakeBackend(Backend):
+         try:
+             _emit_whole_key_debug_event("get", len(keys))
+             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+-            res_list = list(res)
++            res_list = require_aligned_batch_results("batch_get_into_multi_buffers", keys, res)
+             failed_codes = [int(value) for value in res_list if value < 0]
+             failed_count = len(failed_codes)
+             error_codes = sorted(set(failed_codes))
+@@ -526,8 +634,30 @@ class MooncakeStoreConfig:
+     enable_ssd_offload: bool = False
+     ssd_offload_path: str = ""
+     tenant_id: str = DEFAULT_TENANT_ID
++    local_hostname: str | None = None
++    ascend_transfer_mode: str | None = None
++    replica_num: int | None = None
++    nof_replica_num: int | None = None
+ 
+     def __post_init__(self) -> None:
++        if self.local_hostname is not None and (
++            not isinstance(self.local_hostname, str) or not self.local_hostname.strip()
++        ):
++            raise ValueError("local_hostname must be a non-empty management address")
++        for name in ("replica_num", "nof_replica_num"):
++            value = getattr(self, name)
++            if value is not None and (type(value) is not int or value < 0):
++                raise ValueError(f"{name} must be a non-negative integer")
++        if self.replica_counts_explicit:
++            if (self.replica_num if self.replica_num is not None else 1) + (self.nof_replica_num or 0) == 0:
++                raise ValueError("At least one memory or NoF replica is required")
++            if self.nof_replica_num and self.prefer_alloc_in_same_node:
++                raise ValueError("NoF requires prefer_alloc_in_same_node=false")
++        if self.ascend_transfer_mode is not None:
++            if self.ascend_transfer_mode not in ("parameter_direct", "data_staging") or self.protocol != "rdma":
++                raise ValueError("Ascend Store mode requires protocol=rdma and a supported mode")
++            if self.enable_ssd_offload:
++                raise ValueError("Ascend RDMA Store supports MEMORY/NOF_SSD, not enable_ssd_offload")
+         if not self.enable_ssd_offload:
+             return
+         if not self.ssd_offload_path:
+@@ -537,6 +667,10 @@ class MooncakeStoreConfig:
+         if not os.path.isabs(self.ssd_offload_path):
+             raise ValueError(f"ssd_offload_path must be an absolute path, got: {self.ssd_offload_path!r}")
+ 
++    @property
++    def replica_counts_explicit(self) -> bool:
++        return self.replica_num is not None or self.nof_replica_num is not None
++
+     @staticmethod
+     def from_file(file_path: str) -> "MooncakeStoreConfig":
+         with open(file_path) as file:
+@@ -561,6 +695,10 @@ class MooncakeStoreConfig:
+             enable_ssd_offload=bool(config.get("enable_ssd_offload", False)),
+             ssd_offload_path=config.get("ssd_offload_path", ""),
+             tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
++            local_hostname=config.get("local_hostname"),
++            ascend_transfer_mode=_parse_ascend_transfer_mode(config),
++            replica_num=_parse_replica_count(config, "replica_num"),
++            nof_replica_num=_parse_replica_count(config, "nof_replica_num"),
+         )
+ 
+     @staticmethod
+@@ -571,6 +709,45 @@ class MooncakeStoreConfig:
+         return MooncakeStoreConfig.from_file(config_path)
+ 
+ 
++def _parse_replica_count(config: dict[str, Any], name: str) -> int | None:
++    if name not in config:
++        return None
++    value = config[name]
++    if type(value) is not int or value < 0:
++        raise ValueError(f"{name} must be a non-negative integer")
++    return value
++
++
++def _parse_ascend_transfer_mode(config: dict[str, Any]) -> str | None:
++    if "ascend_transfer" in config:
++        value = config["ascend_transfer"]
++        if not isinstance(value, dict) or value.get("mode") not in ("parameter_direct", "data_staging"):
++            raise ValueError("ascend_transfer.mode must be parameter_direct or data_staging")
++        mode = value["mode"]
++    elif "data_plane" in config:
++        raise ValueError("data_plane requires explicit ascend_transfer.mode")
++    elif "parameter_plane" in config:
++        mode = "parameter_direct"
++    else:
++        return None
++    if config.get("protocol") != "rdma":
++        raise ValueError("Ascend Store modes require protocol=rdma")
++    plane_name = "data_plane" if mode == "data_staging" else "parameter_plane"
++    plane = config.get(plane_name)
++    if not isinstance(plane, dict):
++        raise ValueError(f"{mode} requires {plane_name}")
++    if type(plane.get("schema_version")) is not int or plane["schema_version"] != 1:
++        raise ValueError(f"{plane_name}.schema_version must be 1")
++    if plane.get("network") != "rdma" or plane.get("strict_route", True) is not True:
++        raise ValueError(f"{plane_name} requires network=rdma and strict_route=true")
++    if not isinstance(plane.get("devices"), dict) or not plane["devices"]:
++        raise ValueError(f"{plane_name}.devices must contain physical NPU mappings")
++    if mode == "parameter_direct" and plane.get("memory_registration") != "ub":
++        raise ValueError("parameter_plane requires memory_registration=ub")
++    # C++ selects and validates the current physical NPU, device, IP and GID.
++    return mode
++
++
+ def _normalize_tenant_id(value: Any) -> str:
+     if value is None:
+         return DEFAULT_TENANT_ID
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+index a4cf806787d1f80453d336bf1e6a0d130d23691c..22903448a41cfcd05853b5746b7b1a27cb04eead 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/kv_transfer.py
+@@ -1330,6 +1330,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
+                     time.perf_counter() - load_get_start,
+                     len(key_list_c),
+                 )
++            if getattr(self.m_store, "fail_request_on_load_error", False) is True and (
++                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
++            ):
++                # rc1 has no request-failure output for multi-group KV. Let run()
++                # retain the error and the worker report it before KV is used.
++                req_meta.can_save = False
++                raise RuntimeError(f"RDMA Store load failed for request {req_id}")
+             if ret is not None and any(r != 0 for r in ret):
+                 missing_block_ids = record_failed_blocks(
+                     block_id_list_c,
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+index 505ec5a80197bff8949ab9b36d57b0eee3dcf2a9..e42cfe3e2fb6e8368ee6dfcfbf4707f75b8a1d93 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_worker.py
+@@ -942,11 +942,11 @@ class KVPoolWorker:
+         return block_len, block_stride, region_len, block_size_scale
+ 
+     @staticmethod
+-    def _get_storage_key(cache: torch.Tensor) -> int:
++    def _get_cache_storage(cache: torch.Tensor) -> torch.storage.UntypedStorage | torch.storage.TypedStorage:
+         try:
+-            return cache.untyped_storage().data_ptr()
++            return cache.untyped_storage()
+         except AttributeError:
+-            return cache.storage().data_ptr()
++            return cache.storage()
+ 
+     def _extract_physical_layer_index(self, layer_name: str) -> int:
+         base_layers = getattr(
+@@ -1138,7 +1138,9 @@ class KVPoolWorker:
+ 
+         self.kv_caches_base_addr = []
+ 
++        align_registration = getattr(self.m_store, "requires_4k_kv_registration", False) is True
+         registered_regions: dict[int, tuple[int, int]] = {}
++        storage_ends: dict[int, int] = {}
+         registration_caches = (
+             {**kv_caches, **draft_caches} if getattr(self, "dspark_prefix_cache", None) is not None else kv_caches
+         )
+@@ -1149,7 +1151,8 @@ class KVPoolWorker:
+                 if not isinstance(region_len, int):
+                     region_len = 0
+                 self.kv_caches_base_addr.append(base_addr)
+-                storage_key = self._get_storage_key(cache)
++                storage = self._get_cache_storage(cache)
++                storage_key = storage.data_ptr()
+                 start = base_addr
+                 end = base_addr + region_len
+                 if storage_key in registered_regions:
+@@ -1157,8 +1160,26 @@ class KVPoolWorker:
+                     registered_regions[storage_key] = (min(old_start, start), max(old_end, end))
+                 else:
+                     registered_regions[storage_key] = (start, end)
++                    if align_registration:
++                        storage_ends[storage_key] = storage_key + storage.nbytes()
+ 
+         self._align_kv_ptrs(registered_regions)
++        if align_registration:
++            # Align HRN5 HBM registration lengths to 4 KiB. The padding stays
++            # inside the backing storage and does not affect KV transfer sizes.
++            mr_alignment = 4 * 1024
++            for storage_base, (start, end) in registered_regions.items():
++                length = end - start
++                padded_end = end + (-length % mr_alignment)
++                storage_end = storage_ends[storage_base]
++                if start < storage_base or padded_end > storage_end:
++                    raise RuntimeError(
++                        "Mooncake parameter_direct cannot align KV registration to 4 KiB within its storage: "
++                        f"start={start:#x}, length={length}, aligned_length={padded_end - start}, "
++                        f"storage=[{storage_base:#x}, {storage_end:#x}), "
++                        f"missing_tail_bytes={max(0, padded_end - storage_end)}"
++                    )
++                registered_regions[storage_base] = (start, padded_end)
+         ptrs = [start for start, _ in registered_regions.values()]
+         lengths = [end - start for start, end in registered_regions.values()]
+ 
+@@ -1354,6 +1375,11 @@ class KVPoolWorker:
+                 time.perf_counter() - load_get_start,
+                 len(key_list_c),
+             )
++            if getattr(self.m_store, "fail_request_on_load_error", False) is True and (
++                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
++            ):
++                request.can_save = False
++                raise RuntimeError(f"RDMA Store load failed for request {request.req_id}")
+             if ret is not None and any(r != 0 for r in ret):
+                 missing_block_ids = record_failed_blocks(
+                     block_id_list_c,
+@@ -3297,6 +3323,8 @@ class KVPoolWorker:
+ 
+         done_recving = set()
+         if self.kv_recv_thread is not None:
++            if getattr(self.m_store, "fail_request_on_load_error", False) is True:
++                self.kv_recv_thread.raise_if_failed()
+             self.kv_recv_thread.discard_finished_requests(meta.preempted_req_ids)
+             if self.load_async:
+                 done_recving = self.kv_recv_thread.get_and_clear_finished_requests(meta.loading_req_ids)
+-- 
+2.53.0.windows.2
+
