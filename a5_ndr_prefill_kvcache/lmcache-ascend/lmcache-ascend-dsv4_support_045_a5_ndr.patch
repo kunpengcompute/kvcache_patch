@@ -1,0 +1,1399 @@
+diff --git a/csrc/common/managed_mem.cpp b/csrc/common/managed_mem.cpp
+index 4fcbcc300474d73f54a7d6a57784773a2ea75750..bb64fd725b185e151aeaad994e246f41ed6c45bf 100644
+--- a/csrc/common/managed_mem.cpp
++++ b/csrc/common/managed_mem.cpp
+@@ -152,15 +152,15 @@ HostRegisteredMemoryManager::halRegisterHostPtr(void *hostPtr,
+ int HostRegisteredMemoryManager::aclUnregisterHostPtr(void *hostPtr) {
+   LMCACHE_ASCEND_CHECK(hostPtr != nullptr, "Error: hostPtr cannot be null.");
+ 
+-  // we don't actually mind if it doesn't unregister,
+-  // at context destroy it should be unregister anyway.
++  // Retain the mapping on failure: callers must not unmap registered pages.
+   const std::unique_lock<std::shared_mutex> guard(this->mux);
+   if (this->allocatedMap.count(hostPtr) == 0) {
+     // we probably did not register anyway
+     return 0;
+   }
+   aclError err = aclrtHostUnregister(hostPtr);
+-  this->allocatedMap.erase(hostPtr);
++  if (err == ACL_SUCCESS)
++    this->allocatedMap.erase(hostPtr);
+   return static_cast<int>(err);
+ };
+ 
+@@ -175,6 +175,8 @@ int HostRegisteredMemoryManager::halUnregisterHostPtr(void *hostPtr) {
+   auto err = halHostUnregisterEx(reinterpret_cast<void *>(hostPtr),
+                                  static_cast<UINT32>(record.device),
+                                  HOST_MEM_MAP_DEV_PCIE_TH);
++  if (err == 0)
++    this->allocatedMap.erase(hostPtr);
+   return static_cast<int>(err);
+ }
+ 
+diff --git a/csrc/common/mem_alloc.cpp b/csrc/common/mem_alloc.cpp
+index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e92085025c 100644
+--- a/csrc/common/mem_alloc.cpp
++++ b/csrc/common/mem_alloc.cpp
+@@ -5,10 +5,98 @@
+ #include <cstring> // for strerror
+ #include <errno.h>
+ #include <numaif.h>
++#include <iostream>
++#include <mutex>
++#include <stdexcept>
++#include <unordered_map>
+ #include <string>
+ #include <sys/mman.h>
+ 
++namespace {
++struct MmapAllocation {
++  std::size_t size;
++  bool registered;
++};
++std::mutex mmap_allocations_mutex;
++std::unordered_map<void *, MmapAllocation> mmap_allocations;
++
++bool use_mmap_allocator() {
++  const char *mode = std::getenv("LMCACHE_ASCEND_CPU_ALLOCATOR");
++  if (mode == nullptr || mode[0] == '\0' || std::strcmp(mode, "acl") == 0)
++    return false;
++  if (std::strcmp(mode, "mmap") == 0)
++    return true;
++  throw std::runtime_error(
++      "LMCACHE_ASCEND_CPU_ALLOCATOR must be acl or mmap");
++}
++
++uintptr_t alloc_mmap_pinned_ptr(std::size_t size) {
++  if (size == 0)
++    throw std::runtime_error("mmap host allocation size must be greater than zero");
++  const char *soc = aclrtGetSocName();
++  if (soc != nullptr && std::string(soc).find("310") != std::string::npos)
++    throw std::runtime_error("mmap host allocator requires HostRegister support; "
++                             "use the default acl allocator on Ascend 310");
++  void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (ptr == MAP_FAILED)
++    throw std::runtime_error(std::string("mmap host allocation failed: ") +
++                             strerror(errno));
++
++  // Record ownership before registration so no container allocation is needed
++  // after the driver has registered the pages.
++  std::lock_guard<std::mutex> lock(mmap_allocations_mutex);
++  try {
++    mmap_allocations.emplace(ptr, MmapAllocation{size, false});
++  } catch (...) {
++    munmap(ptr, size);
++    throw;
++  }
++  // Populate ordinary host pages before registering them, as in the NUMA path.
++  std::memset(ptr, 0, size);
++  // Keep the host address for CPU/RDMA use. register_ptr records the distinct
++  // device alias for NPU kernels and preserves the existing driver dispatch.
++  // If register_ptr throws unexpectedly, retain ownership conservatively:
++  // the driver may already have registered the address.
++  void *device_ptr = register_ptr(ptr, size);
++  if (device_ptr == nullptr) {
++    int result = munmap(ptr, size);
++    if (result == 0)
++      mmap_allocations.erase(ptr);
++    throw std::runtime_error("mmap host allocation: register_ptr failed");
++  }
++  mmap_allocations.at(ptr).registered = true;
++  std::clog << "LMCache Ascend CPU allocator=mmap host_ptr=" << ptr
++            << " device_ptr=" << device_ptr << " bytes=" << size << std::endl;
++  return reinterpret_cast<uintptr_t>(ptr);
++}
++
++// Dispatch by allocation provenance, never by the current environment.
++bool free_mmap_pinned_ptr(void *ptr) {
++  std::lock_guard<std::mutex> lock(mmap_allocations_mutex);
++  auto it = mmap_allocations.find(ptr);
++  if (it == mmap_allocations.end())
++    return false;
++  if (it->second.registered) {
++    int err = unregister_ptr(ptr);
++    if (err != 0)
++      throw std::runtime_error("mmap host unregister_ptr failed: " +
++                               std::to_string(err));
++    it->second.registered = false;
++  }
++  // Do not unmap a still-registered allocation after an unregister failure.
++  // Preserve the record if munmap fails, allowing a subsequent free to retry.
++  if (munmap(ptr, it->second.size) != 0)
++    throw std::runtime_error(std::string("mmap host munmap failed: ") +
++                             strerror(errno));
++  mmap_allocations.erase(it);
++  return true;
++}
++} // namespace
++
+ uintptr_t alloc_pinned_ptr(std::size_t size, unsigned int flags) {
++  if (use_mmap_allocator())
++    return alloc_mmap_pinned_ptr(size);
+   void *ptr = nullptr;
+   // no flags
+   aclError err = aclrtMallocHost(&ptr, size);
+@@ -35,6 +123,8 @@ uintptr_t alloc_pinned_ptr(std::size_t size, unsigned int flags) {
+ }
+ 
+ void free_pinned_ptr(uintptr_t ptr) {
++  if (free_mmap_pinned_ptr(reinterpret_cast<void *>(ptr)))
++    return;
+   unregister_ptr(reinterpret_cast<void *>(ptr));
+   aclError err = aclrtFreeHost(reinterpret_cast<void *>(ptr));
+   if (err != ACL_SUCCESS) {
+diff --git a/csrc/common/mem_alloc.h b/csrc/common/mem_alloc.h
+index 7a366731ddd336233b4418ca02dbda6cbc3ff7a7..e34cb48b719eb222bf209c41f32850a59c5ffab7 100644
+--- a/csrc/common/mem_alloc.h
++++ b/csrc/common/mem_alloc.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstddef>
+ #include <cstdint>
+ 
+ /*
+diff --git a/examples/mooncake_ndr/lmcache.yaml b/examples/mooncake_ndr/lmcache.yaml
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c0181e7dd0b199a0f236cc14c0198a21de36746
+--- /dev/null
++++ b/examples/mooncake_ndr/lmcache.yaml
+@@ -0,0 +1,26 @@
++# Paired with LMCache v0.4.5 plus the NDR changes in this workspace.
++# Export MOONCAKE_CONFIG_PATH to your existing parameter_direct + NoF JSON.
++chunk_size: 256
++local_cpu: true
++max_local_cpu_size: 20
++local_disk: null
++remote_url: "mooncakestore://198.51.100.20:50051"
++remote_serde: "naive"
++use_layerwise: false
++enable_blending: false
++enable_async_loading: false
++enable_pd: false
++enable_p2p: false
++save_unfull_chunk: false
++store_async: true
++store_location: null
++retrieve_locations:
++  - "LocalCPUBackend"
++  - "RemoteBackend"
++ascend_flatten_multi_spec: true
++ascend_bundle_multi_spec: true
++extra_config:
++  mooncake_ndr_read: true
++  save_chunk_meta: false
++  save_only_first_rank: false
++  remote_enable_mla_worker_id_as0: false
+diff --git a/lmcache_ascend/__init__.py b/lmcache_ascend/__init__.py
+index bde7e43a6c5651b561472ec0842ae8457b1945be..2c7ccc78aad09694a233f161be3df0a2bdcb26c5 100644
+--- a/lmcache_ascend/__init__.py
++++ b/lmcache_ascend/__init__.py
+@@ -752,10 +752,9 @@ def _patch_vllm_v1_adapter():
+ def _patch_vllm_ascend_connector():
+     """Use LMCache-Ascend's SupportsHMA connector for the vllm-ascend registry name.
+ 
+-    vllm-ascend registers ``LMCacheAscendConnector`` against a stub module that
+-    re-exports upstream ``LMCacheConnectorV1``. Wrap only
+-    ``vllm_ascend.distributed.kv_transfer.register_connector`` so the factory
+-    loader is swapped immediately after vllm-ascend registers connectors.
++    Older vllm-ascend versions register a stub for this name; newer versions
++    may omit it. Register the plugin entry when absent and replace an existing
++    stub after vllm-ascend registers its connectors, without modifying its source.
+     """
+     # First Party
+     from lmcache_ascend.integration.vllm.lmcache_ascend_connector import (
+@@ -775,6 +774,11 @@ def _patch_vllm_ascend_connector():
+ 
+     def _point_factory_at_ascend_connector() -> None:
+         if _CONNECTOR_NAME not in KVConnectorFactory._registry:
++            KVConnectorFactory.register_connector(
++                _CONNECTOR_NAME,
++                "lmcache_ascend.integration.vllm.lmcache_ascend_connector",
++                "LMCacheAscendConnector",
++            )
+             return
+         KVConnectorFactory._registry[_CONNECTOR_NAME] = lambda: LMCacheAscendConnector
+ 
+diff --git a/lmcache_ascend/integration/vllm/multi_spec_flatten.py b/lmcache_ascend/integration/vllm/multi_spec_flatten.py
+index db6f8f1654cd83c2330c31e04284c6ba557360b7..6068894dba5693e40dcc5f35e8bfc11bfed8a138 100644
+--- a/lmcache_ascend/integration/vllm/multi_spec_flatten.py
++++ b/lmcache_ascend/integration/vllm/multi_spec_flatten.py
+@@ -93,7 +93,15 @@ def _is_kernel_native_tuple(entry: _KVEntry) -> bool:
+     """True when the NPU connector transfers this tuple without exploding to 3-D."""
+     if not isinstance(entry, tuple):
+         return False
+-    return KVCacheFormat.detect([entry]) in _KERNEL_NATIVE_FORMATS
++    fmt = KVCacheFormat.detect([entry])
++    # GLM C8's separate indexer spec exports (int8 KV, fp16 scale). The
++    # homogeneous MLA/DSA kernels and their element-based group shapes cannot
++    # represent it. Keep the dedicated four-plane C8 format, but send other
++    # mixed-dtype tuples through the byte-packed multi-plane bundle below.
++    dtypes = {tensor.dtype for tensor in _entry_planes(entry)}
++    if len(dtypes) > 1 and fmt != KVCacheFormat.DSA_C8_KV:
++        return False
++    return fmt in _KERNEL_NATIVE_FORMATS
+ 
+ 
+ def _primary_scheduler_group_for_layer(
+diff --git a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
+index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831e31358bc 100644
+--- a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
++++ b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
+@@ -247,6 +247,10 @@ class LMCacheAscendConnectorV1Impl(
+         if self.state_layouts:
+             engine.state_layouts = self.state_layouts
+         self._manager.post_init()
++        if engine is not None and self.config.get_extra_config_value(
++            "mooncake_ndr_read", False
++        ):
++            engine.configure_mooncake_ndr(list(flat_kv.values()))
+         if self.state_layouts:
+             # Storage is created by post_init(), after KV group metadata is ready.
+             locations = state_store_locations(engine.storage_manager)
+@@ -276,7 +280,10 @@ class LMCacheAscendConnectorV1Impl(
+             metadata, "native_mm_finished_req_ids", ()
+         )
+ 
+-        if self._num_kv_groups <= 1:
++        ndr_enabled = bool(
++            self.config.get_extra_config_value("mooncake_ndr_read", False)
++        )
++        if self._num_kv_groups <= 1 and not ndr_enabled:
+             super().start_load_kv(forward_context, **kwargs)
+             self._mark_failed_p2p_loads_for_recompute()
+             return
+@@ -383,9 +390,11 @@ class LMCacheAscendConnectorV1Impl(
+                 "request_configs": request.request_configs,
+                 "req_id": request.req_id,
+             }
+-            if request.num_kv_groups > 1:
+-                retrieve_kwargs["slot_mappings_by_group"] = tuple(slot_mappings_cpu)
+-                retrieve_kwargs["slot_mappings_npu_by_group"] = tuple(slot_mappings_npu)
++            # Scheduler groups and KV layout groups are different: mixed KV
++            # layouts can share one scheduler block table. Preserve that one
++            # mapping rather than dropping it or duplicating it per layout.
++            retrieve_kwargs["slot_mappings_by_group"] = tuple(slot_mappings_cpu)
++            retrieve_kwargs["slot_mappings_npu_by_group"] = tuple(slot_mappings_npu)
+             if filtered_slot_mappings_npu is not None:
+                 retrieve_kwargs["filtered_slot_mappings_npu"] = (
+                     filtered_slot_mappings_npu
+@@ -768,7 +777,10 @@ class LMCacheAscendConnectorV1Impl(
+                 # Re-derive how many leading tokens are *already local* and, if
+                 # a remote-loaded prefix is missing locally, persist it into the
+                 # local backend so later hits stay local.
+-                persist_remote_skip = self._local_persist_skip(request, token_ids)
++                persist_remote_skip = None
++                # NDR saves only the suffix beyond the prefix already loaded into HBM.
++                if not self.config.get_extra_config_value("mooncake_ndr_read", False):
++                    persist_remote_skip = self._local_persist_skip(request, token_ids)
+                 # lmcache-ascend end ----------------------------------------
+ 
+                 if (
+@@ -887,11 +899,9 @@ class LMCacheAscendConnectorV1Impl(
+                     "ordering_event": ordering_event,
+                     "slot_mapping_npu": slot_mapping_npu,
+                 }
+-                if request.num_kv_groups > 1:
+-                    store_kwargs["slot_mappings_by_group"] = tuple(slot_mappings_cpu)
+-                    store_kwargs["slot_mappings_npu_by_group"] = tuple(
+-                        slot_mappings_npu
+-                    )
++                # A single scheduler group may back several KV layout groups.
++                store_kwargs["slot_mappings_by_group"] = tuple(slot_mappings_cpu)
++                store_kwargs["slot_mappings_npu_by_group"] = tuple(slot_mappings_npu)
+                 if filtered_slot_mappings_npu is not None:
+                     store_kwargs["filtered_slot_mappings_npu"] = (
+                         filtered_slot_mappings_npu
+diff --git a/lmcache_ascend/v1/cache_engine.py b/lmcache_ascend/v1/cache_engine.py
+index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675282bf120 100644
+--- a/lmcache_ascend/v1/cache_engine.py
++++ b/lmcache_ascend/v1/cache_engine.py
+@@ -34,6 +34,7 @@ from lmcache_ascend.v1.gdn_async_store import (
+     wait_pending,
+ )
+ from lmcache_ascend.v1.memory_management import is_multi_group_memory_obj
++from lmcache_ascend.v1.mooncake_ndr import MooncakeNDRReader
+ from lmcache_ascend.v1.state_cache import StateCache
+ from lmcache_ascend.v1.storage_backend.pd.handoff import (
+     split_pd_handoff_request_config,
+@@ -100,11 +101,12 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+             broadcast_fn,
+             broadcast_object_fn,
+         )
++        self.mooncake_ndr_reader: Optional[MooncakeNDRReader] = None
+         self.is_store_async = self.config.store_async
+         self._store_queue_maxsize = max(0, int(self.config.store_async_max_queue_size))
++        self._store_queue: Optional[queue.Queue] = None
++        self._store_worker_thread: Optional[threading.Thread] = None
+         if self.is_store_async:
+-            self._store_queue: Optional[queue.Queue] = None
+-            self._store_worker_thread: Optional[threading.Thread] = None
+             self._store_lock = threading.Lock()
+             self._store_cv = threading.Condition(self._store_lock)
+ 
+@@ -134,6 +136,25 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+         self._init_gdn_async_store()
+         self._gdn_transfer_lock = threading.RLock()
+ 
++    def configure_mooncake_ndr(self, kv_caches: list[Any]) -> None:
++        """Register final paged HBM after KV layout and storage initialization."""
++        if not self.config.get_extra_config_value("mooncake_ndr_read", False):
++            return
++        if self.mooncake_ndr_reader is not None:
++            raise RuntimeError("Mooncake NDR does not permit live KV re-registration")
++        self.mooncake_ndr_reader = MooncakeNDRReader(self, kv_caches)
++
++    def retrieve_direct(
++        self,
++        location: str,
++        blocks: List[Tuple[CacheEngineKey, int, int]],
++        **kwargs: Any,
++    ) -> Optional[List[int]]:
++        """Bypass MemoryObj allocation and scatter kernels for Mooncake SSD hits."""
++        if self.mooncake_ndr_reader is None:
++            return None
++        return self.mooncake_ndr_reader.retrieve(location, blocks, **kwargs)
++
+     def _is_pd_receiver(self) -> bool:
+         config = getattr(self, "config", None)
+         return bool(
+@@ -1471,7 +1492,10 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+                             break
+                         time.sleep(0.01)
+                 if self._store_worker_thread is not None:
+-                    self._store_worker_thread.join(timeout=10)
++                    # NDR owns final page registrations: do not release them or
++                    # the CPU allocator while a store worker still gathers KV.
++                    ndr = self.config.get_extra_config_value("mooncake_ndr_read", False)
++                    self._store_worker_thread.join(timeout=None if ndr else 10)
+                     if self._store_worker_thread.is_alive():
+                         logger.warning(
+                             "Ascend store worker did not stop within 10s; "
+@@ -1486,4 +1510,8 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+         with self._engine_state_lock:
+             for lookup_id in list(getattr(self, "_state_lookup_selections", {})):
+                 release_engine_selection(self, lookup_id)
++        if self.mooncake_ndr_reader is not None:
++            # StorageManager closes CPU backends before remote backends. Close
++            # registered native I/O first so its CPU/HBM sources remain valid.
++            self.mooncake_ndr_reader.close()
+         super().close()
+diff --git a/lmcache_ascend/v1/kv_format.py b/lmcache_ascend/v1/kv_format.py
+index 777fb3ad565e78718b722cfef40b945e60edee2a..2043970c25448263470c5842d22fae581e13e993 100644
+--- a/lmcache_ascend/v1/kv_format.py
++++ b/lmcache_ascend/v1/kv_format.py
+@@ -51,7 +51,7 @@ def _plane_block_size(tensor: torch.Tensor, *, is_310p: bool = False) -> int:
+ # misclassify them as MULTI_PLANE_KV; genuine multi-plane tuples route the NPU
+ # connector to the fused multi-plane kernel instead of SEPARATE_KV / DSA_C8.
+ def _is_multi_plane_tuple(cache_entry: Sequence[torch.Tensor]) -> bool:
+-    """True when planes have heterogeneous block sizes (independent paging)."""
++    """True for tagged/heterogeneous paging or a mixed-dtype two-plane row."""
+     # A MultiPlaneBundle provenance tag is positive proof of independent
+     # paging even when all planes share one block size; the bundling path
+     # only tags config-verified bundles, so the tag is trusted directly.
+@@ -64,6 +64,17 @@ def _is_multi_plane_tuple(cache_entry: Sequence[torch.Tensor]) -> bool:
+     tensors = [t for t in cache_entry if isinstance(t, torch.Tensor) and t.ndim >= 3]
+     if len(tensors) < 2:
+         return False
++    # An untagged indexer/scale pair can share paging geometry but have
++    # different element widths (e.g. FP8 + FP32). It must use byte-packed
++    # transfers: the homogeneous MLA layout would count scale elements
++    # using the indexer's dtype. Shared reinterpretation blobs were excluded
++    # above; four-plane DSA-C8 keeps its dedicated classification below.
++    if (
++        len(cache_entry) == len(tensors) == 2
++        and tensors[0].dtype != tensors[1].dtype
++        and tensors[0].shape[:2] == tensors[1].shape[:2]
++    ):
++        return True
+     block_sizes = {_plane_block_size(t) for t in tensors}
+     return len(block_sizes) > 1
+ 
+diff --git a/lmcache_ascend/v1/kv_layer_groups.py b/lmcache_ascend/v1/kv_layer_groups.py
+index df40c0bfdb63c69ce69b0553c5bd77768bb9421b..d252571f2f9e764aef632e9abc83172e63cec3dc 100644
+--- a/lmcache_ascend/v1/kv_layer_groups.py
++++ b/lmcache_ascend/v1/kv_layer_groups.py
+@@ -357,6 +357,8 @@ def build_kv_layer_groups(
+         multi_plane_hidden_bytes: tuple[int, ...] | None = None
+         if isinstance(rep, (tuple, list)) and _uses_packed_multi_plane_row(rep):
+             rep_dtype = torch.uint8
++            # The MemoryObj row is measured in bytes, including scale planes.
++            shape_desc.element_size = 1
+             plane_slot_bytes = _plane_slot_bytes(rep, is_310p=is_310p)
+             shape_desc.hs = _lmc_chunk_hidden_bytes(
+                 plane_slot_bytes, physical_chunk_size
+diff --git a/lmcache_ascend/v1/mooncake_ndr.py b/lmcache_ascend/v1/mooncake_ndr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2dabb1352905389db331f3b5daaaa825f48e9d1e
+--- /dev/null
++++ b/lmcache_ascend/v1/mooncake_ndr.py
+@@ -0,0 +1,319 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Read raw Mooncake SSD chunks into final vLLM NPU pages, without staging.
++
++Only full, uncompressed chunks are accepted. Packed C8 rows must have no
++alignment holes: scatter-get consumes the entire source object sequentially.
++All descriptors below are CPU metadata; none allocates a payload tensor.
++"""
++
++# Standard
++from dataclasses import dataclass
++from typing import Any, Sequence
++import math
++
++# Third Party
++from lmcache.logging import init_logger
++from lmcache.utils import CacheEngineKey
++from lmcache.v1.storage_backend.connector.instrumented_connector import (
++    InstrumentedRemoteConnector,
++)
++from lmcache.v1.storage_backend.connector.mooncakestore_connector import (
++    MooncakestoreConnector,
++)
++from lmcache.v1.token_database import ChunkedTokenDatabase
++import torch
++
++logger = init_logger(__name__)
++
++PLANE_ALIGNMENT_BYTES = 32
++MAX_NATIVE_RESULT_BYTES = (1 << 31) - 1  # Mooncake returns vector<int>.
++
++
++def _slot_runs(slots: Sequence[int]) -> tuple[tuple[int, int], ...]:
++    """Coalesce CPU slot metadata once per scheduler group, before layer loops."""
++    runs: list[tuple[int, int]] = []
++    for slot in slots:
++        if runs and runs[-1][0] + runs[-1][1] == slot:
++            start, count = runs[-1]
++            runs[-1] = (start, count + 1)
++        else:
++            runs.append((slot, 1))
++    return tuple(runs)
++
++
++@dataclass(frozen=True)
++class NDRPlane:
++    """One paged tensor view, using byte strides of the actual allocation."""
++
++    tensor: torch.Tensor
++    scheduler_group: int
++
++    def __post_init__(self) -> None:
++        tensor = self.tensor
++        if tensor.device.type != "npu" or tensor.ndim < 3:
++            raise ValueError("NDR requires NPU [block, token, ...] planes")
++        if min(tensor.shape) <= 0 or self.scheduler_group < 0:
++            raise ValueError("Invalid NDR plane geometry")
++        # Match the dense layout consumed by the existing transfer kernels.
++        stride = 1
++        for dim in range(tensor.ndim - 1, 1, -1):
++            if tensor.shape[dim] != 1 and tensor.stride(dim) != stride:
++                raise ValueError("NDR does not support strided token payloads")
++            stride *= tensor.shape[dim]
++        if tensor.stride(1) != stride or tensor.stride(0) != tensor.shape[1] * stride:
++            # The existing multi-plane writer uses tightly packed block strides.
++            # Accepting padded blocks here would disagree with its saved bytes.
++            raise ValueError("NDR plane has an unsupported token/block stride")
++
++    @property
++    def token_bytes(self) -> int:
++        return math.prod(self.tensor.shape[2:]) * self.tensor.element_size()
++
++    def append_destinations(
++        self,
++        runs: Sequence[tuple[int, int]],
++        pointers: list[int],
++        sizes: list[int],
++    ) -> None:
++        """Map CPU slot runs to final HBM slices in source-token order."""
++        tensor = self.tensor
++        block_size = int(tensor.shape[1])
++        capacity = int(tensor.shape[0]) * block_size
++        item_bytes = tensor.element_size()
++        for slot, count in runs:
++            if slot < 0 or count <= 0 or slot + count > capacity:
++                raise ValueError("NDR slot is invalid or outside the paged tensor")
++            block, offset = divmod(slot, block_size)
++            ptr = tensor.data_ptr() + (
++                block * tensor.stride(0) + offset * tensor.stride(1)
++            ) * item_bytes
++            # Do not merge across planes: neighboring allocations may have
++            # separate MR registrations even when their virtual addresses touch.
++            pointers.append(ptr)
++            sizes.append(count * self.token_bytes)
++
++
++@dataclass(frozen=True)
++class NDRGroup:
++    """Layers in one MemoryObj group, in the writer's exact source order.
++
++    The normal kernel writes plane -> layer -> token. The multi-plane kernel
++    writes layer -> plane -> token, with AlignUp32 plane payload sizes.
++    """
++
++    layers: tuple[tuple[NDRPlane, ...], ...]
++    packed: bool
++
++    def ordered_planes(self) -> tuple[NDRPlane, ...]:
++        if not self.layers or not self.layers[0]:
++            raise ValueError("NDR group has no KV planes")
++        count = len(self.layers[0])
++        if any(len(layer) != count for layer in self.layers):
++            raise ValueError("NDR group has inconsistent layer layouts")
++        if self.packed:
++            return tuple(plane for layer in self.layers for plane in layer)
++        return tuple(layer[p] for p in range(count) for layer in self.layers)
++
++
++class MooncakeNDRReader:
++    """Own immutable HBM descriptors and synchronously load selected SSD hits."""
++
++    def __init__(self, engine: Any, kv_caches: list[Any]) -> None:
++        config = engine.config
++        incompatible = (
++            config.use_layerwise,
++            config.enable_async_loading,
++            config.enable_blending,
++            config.enable_pd,
++            config.enable_p2p,
++            config.save_unfull_chunk,
++            engine.save_only_first_rank,
++            bool(getattr(engine, "state_layouts", ())),
++        )
++        if any(incompatible):
++            raise ValueError(
++                "Mooncake NDR requires synchronous full-chunk retrieval on every "
++                "rank, without layerwise/blending/LMCache-PD/P2P/state-cache modes"
++            )
++        if type(engine.token_database) is not ChunkedTokenDatabase:
++            raise ValueError("Mooncake NDR requires ChunkedTokenDatabase")
++        if config.remote_serde != "naive" or config.get_extra_config_value(
++            "save_chunk_meta", True
++        ):
++            raise ValueError(
++                "Mooncake NDR requires naive serde and save_chunk_meta=false"
++            )
++        if config.get_extra_config_value(
++            "remote_enable_mla_worker_id_as0", engine.metadata.use_mla
++        ):
++            raise ValueError(
++                "Mooncake NDR requires remote_enable_mla_worker_id_as0=false"
++            )
++        self.chunk_size = config.chunk_size
++        if self.chunk_size <= 0 or self.chunk_size % PLANE_ALIGNMENT_BYTES:
++            raise ValueError(
++                "Mooncake NDR chunk_size must be a positive multiple of 32"
++            )
++        storage = engine.storage_manager
++        if storage is None:
++            raise ValueError("Mooncake NDR must initialize after storage_manager")
++        candidates = []
++        for name, backend in storage.storage_backends.items():
++            connection = getattr(backend, "connection", None)
++            if isinstance(connection, InstrumentedRemoteConnector):
++                connection = connection.getWrappedConnector()
++            if isinstance(connection, MooncakestoreConnector):
++                candidates.append((name, connection))
++        if len(candidates) != 1:
++            raise ValueError(
++                "Mooncake NDR requires exactly one Mooncake remote backend"
++            )
++        self.location, self.connector = candidates[0]
++        if not hasattr(self.connector, "batched_get_direct"):
++            raise ValueError("Install the paired LMCache NDR changes")
++        if not callable(
++            getattr(self.connector.store, "batch_get_into_multi_buffers", None)
++        ):
++            raise ValueError("Mooncake build lacks scatter-get support")
++        npu = engine.gpu_connector
++        if not callable(getattr(npu, "describe_ndr_groups", None)):
++            raise ValueError("Mooncake NDR requires VLLMPagedMemNPUConnectorV2")
++        self.groups = npu.describe_ndr_groups(kv_caches)
++        self.planes = tuple(p for group in self.groups for p in group.ordered_planes())
++        self.scheduler_groups = frozenset(p.scheduler_group for p in self.planes)
++        spans = sorted(
++            (p.tensor.data_ptr(), p.tensor.numel() * p.tensor.element_size())
++            for p in self.planes
++        )
++        for (base, size), (next_base, _) in zip(spans, spans[1:]):
++            if base + size > next_base:
++                raise ValueError(
++                    "NDR requires distinct KV planes, without layer buffer reuse"
++                )
++        expected_group_sizes = [
++            math.prod(shape) * dtype.itemsize
++            for shape, dtype in zip(
++                engine.metadata.get_shapes(), engine.metadata.get_dtypes(), strict=True
++            )
++        ]
++        actual_group_sizes = []
++        for group in self.groups:
++            planes = group.ordered_planes()
++            if group.packed and any(
++                p.token_bytes * self.chunk_size % PLANE_ALIGNMENT_BYTES for p in planes
++            ):
++                raise ValueError(
++                    "Packed C8 source has alignment holes; cannot scatter it"
++                )
++            actual_group_sizes.append(
++                sum(p.token_bytes for p in planes) * self.chunk_size
++            )
++        self.chunk_bytes = sum(actual_group_sizes)
++        if actual_group_sizes != expected_group_sizes:
++            plane_layouts = [
++                [
++                    (tuple(p.tensor.shape), str(p.tensor.dtype), p.token_bytes)
++                    for p in group.layers[0]
++                ]
++                for group in self.groups
++            ]
++            raise ValueError(
++                "NDR descriptors differ from the writer's MemoryObj layout: "
++                f"writer_group_bytes={expected_group_sizes}, "
++                f"ndr_group_bytes={actual_group_sizes}, "
++                f"chunk_size={self.chunk_size}, "
++                f"writer_shapes={engine.metadata.get_shapes()}, "
++                f"writer_dtypes={engine.metadata.get_dtypes()}, "
++                f"ndr_planes={plane_layouts}"
++            )
++        if not 0 < self.chunk_bytes <= MAX_NATIVE_RESULT_BYTES:
++            raise ValueError("NDR chunk exceeds Mooncake's native result range")
++        if self.chunk_bytes != self.connector.full_chunk_size_bytes:
++            raise ValueError("Mooncake and Ascend disagree on full-chunk size")
++        self.device = self.planes[0].tensor.device
++        if any(p.tensor.device != self.device for p in self.planes):
++            raise ValueError("NDR planes must belong to one worker device")
++        # Strong references keep backing allocations alive until engine shutdown.
++        # Register storage, not tensor views: views can start at a nonzero offset.
++        regions = sorted(
++            {
++                (
++                    p.tensor.untyped_storage().data_ptr(),
++                    p.tensor.untyped_storage().nbytes(),
++                )
++                for p in self.planes
++            }
++        )
++        self.connector.register_direct_buffers(regions)
++        logger.info(
++            "Mooncake NDR registered %d HBM regions, %d groups, %d bytes/chunk",
++            len(regions),
++            len(self.groups),
++            self.chunk_bytes,
++        )
++
++    def close(self) -> None:
++        """Drain registered I/O before StorageManager releases its CPU pool."""
++        self.connector.close_direct_io()
++
++    def retrieve(
++        self,
++        location: str,
++        blocks: list[tuple[CacheEngineKey, int, int]],
++        **kwargs: Any,
++    ) -> list[int] | None:
++        """Return full bytes only after DMA completed; zero requests recompute."""
++        if location != self.location:
++            return None  # Preserve normal LMCache CPU-hit behavior.
++        mappings = kwargs.get("slot_mappings_by_group")
++        if not mappings or any(
++            sm.device.type != "cpu" or sm.dtype != torch.int64 for sm in mappings
++        ):
++            raise ValueError("Mooncake NDR requires scheduler CPU slot mappings")
++        sizes_by_block: list[list[int]] = []
++        ptrs_by_block: list[list[int]] = []
++        keys: list[CacheEngineKey] = []
++        selected: list[int] = []
++        results = [0] * len(blocks)
++        for index, (key, start, end) in enumerate(blocks):
++            if end - start != self.chunk_size:
++                continue
++            pointers: list[int] = []
++            sizes: list[int] = []
++            try:
++                # Copy only CPU metadata; never copy NPU payload or slots to CPU.
++                slots = {
++                    group: mappings[group][start:end].tolist()
++                    for group in self.scheduler_groups
++                }
++                if any(len(row) != self.chunk_size for row in slots.values()):
++                    raise ValueError("NDR slot mapping is shorter than the chunk")
++                if any(len(set(row)) != len(row) for row in slots.values()):
++                    raise ValueError("NDR chunk aliases its own destination slots")
++                runs = {group: _slot_runs(row) for group, row in slots.items()}
++                for plane in self.planes:
++                    plane.append_destinations(
++                        runs[plane.scheduler_group], pointers, sizes
++                    )
++            except (ValueError, IndexError) as error:
++                logger.warning("Cannot map NDR chunk [%d, %d): %s", start, end, error)
++                continue
++            keys.append(key)
++            selected.append(index)
++            ptrs_by_block.append(pointers)
++            sizes_by_block.append(sizes)
++        if keys:
++            # Order NDR after earlier forward/zeroing/store work on this device.
++            # Native synchronous completion is the fence before attention uses KV.
++            # Do not wrap this call in wait_for/to_thread: page lifetime must cover
++            # every in-flight native operation, including failure paths.
++            torch.npu.synchronize(self.device)
++            counts = self.connector.batched_get_direct(
++                keys, ptrs_by_block, sizes_by_block
++            )
++            for index, count in zip(selected, counts, strict=True):
++                if count == self.chunk_bytes:
++                    results[index] = count
++                else:
++                    logger.warning("Mooncake NDR chunk read failed or short: %s", count)
++        return results
+diff --git a/lmcache_ascend/v1/npu_connector/npu_connectors.py b/lmcache_ascend/v1/npu_connector/npu_connectors.py
+index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04631b972d 100644
+--- a/lmcache_ascend/v1/npu_connector/npu_connectors.py
++++ b/lmcache_ascend/v1/npu_connector/npu_connectors.py
+@@ -32,6 +32,7 @@ from lmcache_ascend.v1.kv_layer_groups import (
+     _lmc_chunk_hidden_bytes,
+     build_kv_layer_groups,
+ )
++from lmcache_ascend.v1.mooncake_ndr import NDRGroup, NDRPlane
+ from lmcache_ascend.v1.npu_connector.utils import permute_kv_caches_to_contiguous
+ from lmcache_ascend.v1.proxy_memory_obj import ProxyMemoryObj
+ from lmcache_ascend.v1.slot_mapping_utils import (
+@@ -240,6 +241,10 @@ def _pointers_for_entry(
+             if multi_plane:
+                 return [_get_primary_blob_view(entry).data_ptr()]
+             return [blob_ptr, blob_ptr]
++        # A single-plane MLA tuple is not a K/V pair. Keep exactly one
++        # address, matching the group's kv_size=1 writer and NDR layout.
++        if isinstance(entry, (tuple, list)) and len(entry) == 1:
++            return [entry[0].data_ptr()]
+         k_cache, v_cache = entry
+         return [k_cache.data_ptr(), v_cache.data_ptr()]
+     if isinstance(entry, torch.Tensor):
+@@ -874,6 +879,86 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+     # Called from register_kv_caches (adapter) so the group manager exists
+     # before post_init / first store; without it, metadata.get_shapes() has
+     # no group info and allocates a single MemoryObj instead of per-group slots.
++    def describe_ndr_groups(self, kv_caches: list[Any]) -> tuple[NDRGroup, ...]:
++        """Describe the existing writer's source layout without a payload buffer.
++
++        Initialize the same pointer/group metadata used by from_gpu. Multi-group
++        and C8 stores use the multi-plane kernel; flat stores use plane-major
++        order across all layers. Reject layouts whose byte order cannot be
++        represented by full-object scatter-get.
++        """
++        if is_310p():
++            raise ValueError("Mooncake NDR does not support 310P packed layouts")
++        self.initialize_kvcaches_ptr(kvcaches=kv_caches)
++        assert self.kvcaches is not None
++        self._initialize_pointers(self.kvcaches)
++        assert self.metadata is not None
++        manager = self.metadata.kv_layer_groups_manager
++        if manager is None:
++            raise ValueError("Mooncake NDR requires initialized KV layer groups")
++        hints = self.layout_hints or {}
++        if any(int(r) != 1 for r in hints.get("compress_ratios_by_group") or ()):
++            raise ValueError("Mooncake NDR does not support compressed KV groups")
++        if any(w is not None for w in hints.get("sliding_window_size_by_group") or ()):
++            raise ValueError("Mooncake NDR does not support sliding-window groups")
++        groups = []
++        for index, group in enumerate(manager.kv_layer_groups):
++            if (
++                group.compress_ratio != 1
++                or group.physical_chunk_size != self.metadata.chunk_size
++            ):
++                raise ValueError("Mooncake NDR requires full uncompressed KV chunks")
++            params = self.per_group_params[index] if self.per_group_params else None
++            packed = params is not None
++            scheduler_group = self._scheduler_slot_group_for_npu_group(
++                index, group.layer_indices
++            )
++            layers = []
++            plane_signature = None
++            for layer_index in group.layer_indices:
++                entry = self.kvcaches[layer_index]
++                if isinstance(entry, (tuple, list)):
++                    if _is_shared_storage_blob(entry):
++                        raise ValueError(
++                            "NDR shared reinterpretation blobs are unsupported"
++                        )
++                    tensors = tuple(entry)
++                elif entry.ndim == 3:
++                    tensors = (entry,)
++                elif entry.ndim == 5 and entry.shape[0] == 2 and not packed:
++                    tensors = (entry[0], entry[1])
++                else:
++                    raise ValueError("Unsupported NDR KV tensor layout")
++                signature = tuple(
++                    (tuple(tensor.shape[1:]), tensor.dtype) for tensor in tensors
++                )
++                if plane_signature is not None and signature != plane_signature:
++                    raise ValueError("NDR group has different per-plane layer shapes")
++                plane_signature = signature
++                if packed:
++                    scheduler_groups = params["scheduler_groups_per_plane"]
++                    if params["num_planes"] != len(tensors):
++                        raise ValueError("NDR planes differ from the writer's pointers")
++                    widths = [
++                        tensor.numel() * tensor.element_size()
++                        // (tensor.shape[0] * tensor.shape[1])
++                        for tensor in tensors
++                    ]
++                    if widths != params["per_plane_hidden_dim_bytes"]:
++                        raise ValueError("NDR plane bytes differ from the writer")
++                else:
++                    if any(tensor.dtype != group.dtype for tensor in tensors):
++                        raise ValueError("Mixed NDR dtypes require a packed writer group")
++                    scheduler_groups = [scheduler_group] * len(tensors)
++                layers.append(
++                    tuple(
++                        NDRPlane(tensor, int(sg))
++                        for tensor, sg in zip(tensors, scheduler_groups, strict=True)
++                    )
++                )
++            groups.append(NDRGroup(tuple(layers), packed))
++        return tuple(groups)
++
+     def ensure_kv_layer_groups(self, kv_caches: List[torch.Tensor]) -> None:
+         """Build ``metadata.kv_layer_groups_manager`` for allocation sizing.
+ 
+@@ -1198,7 +1283,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                 tuple_lens.add(len(entry))
+             else:
+                 tuple_lens.add(0)
+-        self._is_mixed_format = len(tuple_lens) > 1
++        # MULTI_PLANE_KV has no fixed flat-table stride, even when every
++        # layer has the same tuple length (e.g. indexer-only mixed dtypes).
++        self._is_mixed_format = (
++            len(tuple_lens) > 1 or self.kv_format == KVCacheFormat.MULTI_PLANE_KV
++        )
+ 
+         if self._is_mixed_format:
+             logger.info(
+@@ -1248,7 +1337,9 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                 len(pointers_list), dtype=torch.int64, device="cpu"
+             )
+         elif self.kv_format == KVCacheFormat.SEPARATE_KV:
+-            if kv_caches and isinstance(kv_caches[0], torch.Tensor):
++            if kv_caches and (
++                isinstance(kv_caches[0], torch.Tensor) or tuple_lens == {1}
++            ):
+                 self.kv_size = 1
+                 flat_layer_count = len(kv_caches)
+                 if self.num_layers != flat_layer_count:
+@@ -1593,6 +1684,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+             and len(self.group_kv_cache_pointers) > 0
+         )
+ 
++    def _use_grouped_slot_transfer(self, slot_mappings) -> bool:
++        """Keep flat single-group transfers flat when group metadata is present."""
++        return (
++            len(slot_mappings) > 1
++            or self._is_mixed_format
++            or self.kv_format == KVCacheFormat.DSA_C8_KV
++        )
++
+     def _ensure_mp_launch_meta_for_batch(
+         self,
+         starts: Sequence[int],
+@@ -1620,6 +1719,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         self._initialize_pointers(kvcaches)
+         if not self._has_per_group_transfer_infra():
+             return
++        if not self._use_grouped_slot_transfer(slot_mappings_by_group):
++            return
+         chunk_ranges = list(dict.fromkeys(zip(starts, ends, strict=True)))
+         kwargs["mp_launch_meta"] = build_mp_launch_meta(
+             self,
+@@ -1652,7 +1753,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+         stream = self.store_stream if is_store else self.load_stream
+         slot_mappings = kwargs.get("slot_mappings_npu_by_group")
+ 
+-        if slot_mappings is not None and self._has_per_group_transfer_infra():
++        if (
++            slot_mappings is not None
++            and self._has_per_group_transfer_infra()
++            and self._use_grouped_slot_transfer(slot_mappings)
++        ):
+             filtered_slot_mappings_npu = kwargs.get("filtered_slot_mappings_npu")
+             slot_valid_prefix_by_group = kwargs.get("slot_valid_prefix_by_group")
+             if filtered_slot_mappings_npu is None or slot_valid_prefix_by_group is None:
+diff --git a/lmcache_ascend/v1/npu_connector/utils.py b/lmcache_ascend/v1/npu_connector/utils.py
+index 3efd7f77e2b0c4ae44c7fe23bed4d8980516f99c..1f12d388761e7a69b91b94c23aee7b5e16d76ee3 100644
+--- a/lmcache_ascend/v1/npu_connector/utils.py
++++ b/lmcache_ascend/v1/npu_connector/utils.py
+@@ -6,8 +6,11 @@ from typing import List, Tuple, Union
+ from lmcache.v1.gpu_connector.utils import attempt_permute_to_contiguous_view
+ import torch
+ 
+-_KVTupleTwoOrMore = Tuple[torch.Tensor, ...]
+-_KVLayer = Union[torch.Tensor, _KVTupleTwoOrMore]
++# First Party
++from lmcache_ascend.v1.kv_format import MultiPlaneBundle
++
++_KVTupleOneOrMore = Tuple[torch.Tensor, ...]
++_KVLayer = Union[torch.Tensor, _KVTupleOneOrMore]
+ 
+ 
+ def _maybe_permute(tensor: torch.Tensor) -> torch.Tensor:
+@@ -27,7 +30,9 @@ def permute_kv_caches_to_contiguous(
+     """Apply :func:`attempt_permute_to_contiguous_view` to each tensor in *kv_caches*.
+ 
+     Each entry is either a single ``torch.Tensor`` (merged KV) or a tuple of
+-    two or more tensors (e.g. K/V, or more parts). The returned list has the
++    one or more tensors (e.g. a single MLA plane, K/V, or more parts).
++    Singleton tuples remain tuples so grouping and NDR retain their plane layout.
++    The returned list has the
+     same length and
+     structure; tensors are metadata-only permutes where applicable and may
+     share storage with the inputs (see upstream ``attempt_permute_to_contiguous_view``).
+@@ -41,9 +46,9 @@ def permute_kv_caches_to_contiguous(
+         if isinstance(layer, torch.Tensor):
+             results.append(_maybe_permute(layer))
+         elif isinstance(layer, tuple):
+-            if len(layer) < 2:
++            if not layer:
+                 raise ValueError(
+-                    "Tuple KV entries must contain at least two tensors; "
++                    "Tuple KV entries must contain at least one tensor; "
+                     f"got len={len(layer)}"
+                 )
+             permuted: List[torch.Tensor] = []
+@@ -53,7 +58,14 @@ def permute_kv_caches_to_contiguous(
+                         f"Expected torch.Tensor inside KV tuple, got {type(t)}"
+                     )
+                 permuted.append(_maybe_permute(t))
+-            results.append(tuple(permuted))
++            # Preserve verified per-plane paging/dtype provenance through the
++            # metadata-only permutation. Losing this tag can reinterpret a C8
++            # (indexer, scale) bundle as homogeneous MLA and truncate scale bytes.
++            results.append(
++                MultiPlaneBundle(permuted)
++                if isinstance(layer, MultiPlaneBundle)
++                else tuple(permuted)
++            )
+         else:
+             raise ValueError(
+                 f"Unsupported KV cache entry type: {type(layer)} "
+diff --git a/setup.py b/setup.py
+index ec18c13b6a991c340f48699a270f45e44bbb836c..d5e061bb6ae1659b69b29621182d8f0995aac081 100644
+--- a/setup.py
++++ b/setup.py
+@@ -123,6 +123,18 @@ def _get_ascend_env_path(cann_85_or_later):
+     return env_script_path
+ 
+ 
++def _canonical_soc_version(soc_version: str) -> str:
++    """Return the installed CANN configuration's spelling of a SoC name."""
++    soc_version = soc_version.strip()
++    config_dir = Path(_get_ascend_home_path()) / (
++        f"{platform.machine()}-linux/data/platform_config"
++    )
++    for ini in sorted(config_dir.glob("*.ini")):
++        if ini.is_file() and ini.stem.casefold() == soc_version.casefold():
++            return ini.stem
++    return soc_version
++
++
+ def _get_npu_soc():
+     """
+     Retrieves the NPU SoC version by parsing the output of the npu-smi command.
+@@ -137,6 +149,10 @@ def _get_npu_soc():
+     Raises:
+         RuntimeError: If the npu-smi command fails or the output is malformed.
+     """
++    soc_override = os.getenv("SOC_VERSION", "").strip()
++    if soc_override:
++        return _canonical_soc_version(soc_override)
++
+     # Iterate through common NPU IDs (0-7) to find an available one.
+     for npu_id in [0, 1, 2, 3, 4, 5, 6, 7]:
+         try:
+@@ -166,7 +182,7 @@ def _get_npu_soc():
+                         _soc_version = chip_name
+                     else:
+                         _soc_version = "Ascend" + chip_name
+-                return _soc_version
++                return _canonical_soc_version(_soc_version)
+         except subprocess.CalledProcessError:
+             continue
+         except FileNotFoundError as e:
+@@ -177,11 +193,7 @@ def _get_npu_soc():
+ 
+     _soc_version = os.getenv("SOC_VERSION")
+     if _soc_version:
+-        return (
+-            "Ascend" + _soc_version[6:]
+-            if _soc_version.lower().startswith("ascend")
+-            else _soc_version
+-        )
++        return _canonical_soc_version(_soc_version)
+     raise RuntimeError(
+         "No available NPU found, please check npu-smi info or set `SOC_VERSION`"
+     )
+diff --git a/tests/v1/test_host_mmap_allocator.py b/tests/v1/test_host_mmap_allocator.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a597044e1b3643132d61101fb3234af2a1310cc
+--- /dev/null
++++ b/tests/v1/test_host_mmap_allocator.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Hardware smoke tests for the opt-in mmap host allocator.
++
++Run on a dedicated NPU with the rebuilt native extension.
++These tests do not validate NIC MR registration or SPDK SSD transfers.
++"""
++import ctypes
++
++import pytest
++import torch
++
++pytest.importorskip("torch_npu")
++from lmcache_ascend import c_ops
++
++pytestmark = pytest.mark.skipif(
++    not torch.npu.is_available(), reason="requires an Ascend NPU"
++)
++
++
++@pytest.mark.parametrize("allocator", ["acl", "mmap"])
++def test_host_allocator_copy_and_free_after_env_change(monkeypatch, allocator):
++    torch.npu.set_device(0)
++    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", allocator)
++    size = 4 * 1024 * 1024
++    ptr = c_ops.alloc_pinned_ptr(size, 0)
++    host = None
++    raw = None
++    try:
++        alias = c_ops.get_device_ptr(ptr)
++        assert alias != 0
++        assert c_ops.get_device_ptr(ptr + 4096) == alias + 4096
++        if allocator == "mmap":
++            with open("/proc/self/maps") as maps:
++                mapping = next(
++                    line for line in maps
++                    if int(line.split("-")[0], 16) <= ptr
++                    < int(line.split("-")[1].split()[0], 16)
++                )
++            assert "/dev/" not in mapping
++        raw = (ctypes.c_uint8 * size).from_address(ptr)
++        host = torch.frombuffer(raw, dtype=torch.uint8)
++        host.fill_(37)
++        device = host.to("npu", non_blocking=True)
++        torch.npu.synchronize()
++        assert torch.equal(device.cpu(), host)
++        # Free must use allocation provenance even if the option changes.
++        monkeypatch.setenv(
++            "LMCACHE_ASCEND_CPU_ALLOCATOR",
++            "acl" if allocator == "mmap" else "mmap",
++        )
++    finally:
++        torch.npu.synchronize()
++        del host, raw
++        c_ops.free_pinned_ptr(ptr)
++    assert c_ops.get_device_ptr(ptr) == 0
++
++
++def test_mmap_rejects_empty_allocation(monkeypatch):
++    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", "mmap")
++    with pytest.raises(RuntimeError, match="greater than zero"):
++        c_ops.alloc_pinned_ptr(0, 0)
+\ No newline at end of file
+diff --git a/tests/v1/test_kv_layer_groups_npu.py b/tests/v1/test_kv_layer_groups_npu.py
+index 46a82e1266b5c67ec3cff8d661179bafdb06fd6d..7227254ef8120cd8bbede3966227c16946596343 100644
+--- a/tests/v1/test_kv_layer_groups_npu.py
++++ b/tests/v1/test_kv_layer_groups_npu.py
+@@ -575,3 +575,106 @@ def test_split_sw_physical_chunk_size():
+     by_ratio = {g.compress_ratio: g for g in mgr.kv_layer_groups}
+     assert by_ratio[1].physical_chunk_size == 256
+     assert by_ratio[128].physical_chunk_size == 1
++
++
++@pytest.mark.parametrize("container", [tuple, list])
++@pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
++def test_glm_mixed_dtype_indexer_matches_ndr_bytes(
++    container: type, scale_dtype: torch.dtype
++) -> None:
++    """The 21 indexer and 78 MLA layers use actual per-plane byte widths."""
++    nb, bs, chunk = 2, 128, 256
++    caches = [
++        container((
++            torch.zeros(nb, bs, 1, 128, dtype=torch.float8_e4m3fn, device="cpu"),
++            torch.zeros(nb, bs, 1, 1, dtype=scale_dtype, device="cpu"),
++        ))
++        for _ in range(21)
++    ]
++    caches.extend(
++        (torch.zeros(nb, bs, 1, 656, dtype=torch.float8_e4m3fn, device="cpu"),)
++        for _ in range(78)
++    )
++    assert KVCacheFormat.detect([caches[0]]) == KVCacheFormat.MULTI_PLANE_KV
++    manager = _make_ascend_format_manager(
++        caches, KVCacheFormat.detect(caches), nb,
++        lmcache_logical_chunk_size=chunk,
++    )
++    metadata = _make_metadata(
++        manager, use_mla=True, chunk_size=chunk, kv_dtype=torch.float8_e4m3fn
++    )
++    assert metadata.get_dtypes() == [torch.uint8, torch.float8_e4m3fn]
++    assert manager.kv_layer_groups[0].shape_desc.element_size == 1
++    writer_sizes = [
++        shape.numel() * dtype.itemsize
++        for shape, dtype in zip(metadata.get_shapes(), metadata.get_dtypes(), strict=True)
++    ]
++    plane_bytes = [128, torch.empty((), dtype=scale_dtype).element_size()]
++    assert writer_sizes == [
++        21 * chunk * sum(plane_bytes),
++        78 * chunk * 656,
++    ]
++    params = _derive_group_params(
++        caches[0], KVCacheFormat.detect([caches[0]]),
++        manager.kv_layer_groups[0].shape_desc,
++        num_tokens=chunk,
++    )
++    assert params["num_planes"] == 2
++    assert params["per_plane_hidden_dim_bytes"] == plane_bytes
++    assert params["per_plane_block_sizes"] == [bs, bs]
++    assert npu_connectors._pointers_for_entry(
++        caches[0], KVCacheFormat.MULTI_PLANE_KV
++    ) == [t.data_ptr() for t in caches[0]]
++
++
++def test_mixed_dtype_pair_does_not_change_homogeneous_mla_or_shared_blob() -> None:
++    k = torch.zeros(2, 128, 1, 128, dtype=torch.float16, device="cpu")
++    rope = torch.zeros(2, 128, 1, 64, dtype=torch.float16, device="cpu")
++    assert KVCacheFormat.detect([(k, rope)]) == KVCacheFormat.MLA_KV
++    # Reinterpretations of the same allocation are not independent payloads.
++    blob = torch.zeros(2, 128, 1, 128, dtype=torch.float32, device="cpu")
++    alias = blob.view(torch.int8)
++    assert _is_shared_storage_blob((blob, alias))
++    assert KVCacheFormat.detect([(blob, alias)]) != KVCacheFormat.MULTI_PLANE_KV
++    c8 = (
++        k, rope,
++        torch.zeros(2, 128, 1, 128, dtype=torch.int8, device="cpu"),
++        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="cpu"),
++    )
++    assert KVCacheFormat.detect([c8]) == KVCacheFormat.DSA_C8_KV
++
++
++@pytest.mark.parametrize("with_mla", [False, True])
++def test_ndr_mixed_dtype_plane_sizes_on_npu(with_mla: bool) -> None:
++    """Real descriptor construction agrees with metadata before HBM registration."""
++    if not hasattr(torch, "npu") or not torch.npu.is_available():
++        pytest.skip("Ascend NPU is required")
++    caches = [(
++        torch.zeros(2, 128, 1, 128, dtype=torch.float8_e4m3fn, device="npu"),
++        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="npu"),
++    )]
++    if with_mla:
++        caches.append((
++            torch.zeros(2, 128, 1, 656, dtype=torch.float8_e4m3fn, device="npu"),
++        ))
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=656, num_layers=len(caches), use_gpu=False, use_mla=True
++    )
++    connector.metadata = _make_metadata(
++        None, use_mla=True, chunk_size=256, kv_dtype=torch.float8_e4m3fn
++    )
++    groups = connector.describe_ndr_groups(caches)
++    writer_sizes = [
++        shape.numel() * dtype.itemsize
++        for shape, dtype in zip(
++            connector.metadata.get_shapes(),
++            connector.metadata.get_dtypes(), strict=True,
++        )
++    ]
++    ndr_sizes = [
++        sum(p.token_bytes for p in group.ordered_planes()) * 256
++        for group in groups
++    ]
++    assert writer_sizes == ndr_sizes
++    assert ndr_sizes == ([132 * 256, 656 * 256] if with_mla else [132 * 256])
++    assert connector.per_group_params[0]["per_plane_hidden_dim_bytes"] == [128, 4]
+diff --git a/tests/v1/test_npu_connector_utils.py b/tests/v1/test_npu_connector_utils.py
+index c1ff1034e8a99be5cd2c0de15c9a0d8d01c52e92..9e2d3fe375333c0d4f9ddab9e5221efb09be8920 100644
+--- a/tests/v1/test_npu_connector_utils.py
++++ b/tests/v1/test_npu_connector_utils.py
+@@ -4,11 +4,20 @@
+ # Future
+ from __future__ import annotations
+ 
++# Standard
++from types import SimpleNamespace
++
+ # Third Party
++import pytest
+ import torch
+ 
+ # First Party
+-from lmcache_ascend.v1.npu_connector.npu_connectors import VLLMPagedMemNPUConnectorV2
++from lmcache_ascend.v1.kv_format import KVCacheFormat, MultiPlaneBundle
++from lmcache_ascend.v1.npu_connector.npu_connectors import (
++    VLLMPagedMemNPUConnectorV2,
++    _derive_group_params,
++    _pointers_for_entry,
++)
+ from lmcache_ascend.v1.npu_connector.utils import (
+     _maybe_permute,
+     permute_kv_caches_to_contiguous,
+@@ -47,3 +56,80 @@ def test_initialize_kvcaches_ptr_uses_ascend_permute() -> None:
+     connector.initialize_kvcaches_ptr(kvcaches=kv)
+     assert connector.kvcaches is not None
+     assert len(connector.kvcaches) == 1
++
++
++@pytest.mark.parametrize("width", [129, 656])
++def test_singleton_tuple_preserves_plane_and_writer_bytes(width: int) -> None:
++    """GLM single-plane groups keep one pointer and the full token payload."""
++    plane = torch.zeros((2, 4, 1, width), dtype=torch.float8_e4m3fn, device="cpu")
++    result = permute_kv_caches_to_contiguous([(plane,)])
++    assert isinstance(result[0], tuple)
++    assert len(result[0]) == 1
++    actual = result[0][0]
++    assert actual.data_ptr() == plane.data_ptr()
++    assert actual.shape == plane.shape
++    assert actual.dtype == plane.dtype
++    fmt = KVCacheFormat.detect(result, use_mla=True)
++    assert fmt == KVCacheFormat.SEPARATE_KV
++    assert _pointers_for_entry(result[0], fmt) == [plane.data_ptr()]
++    assert _pointers_for_entry(result[0], fmt, multi_plane=True) == [plane.data_ptr()]
++    params = _derive_group_params(
++        result[0], fmt, SimpleNamespace(nb=2, bs=4, kv_size=1)
++    )
++    assert params["num_planes"] == 1
++    assert params["per_plane_hidden_dim_bytes"] == [width * plane.element_size()]
++
++
++def test_singleton_pool_view_preserves_offset_and_stride() -> None:
++    backing = torch.zeros((3, 6, 1, 8), device="cpu")
++    plane = backing[1:, :4]
++    result = permute_kv_caches_to_contiguous([(plane,)])[0][0]
++    assert result.data_ptr() == plane.data_ptr()
++    assert result.storage_offset() == plane.storage_offset()
++    assert result.stride() == plane.stride()
++    assert result.shape == plane.shape
++
++
++def test_singleton_fix_preserves_c8_bundle_tag_and_scale() -> None:
++    indexer = torch.zeros((2, 4, 1, 128), dtype=torch.int8, device="cpu")
++    scale = torch.zeros((2, 4, 1, 1), dtype=torch.float32, device="cpu")
++    result = permute_kv_caches_to_contiguous([MultiPlaneBundle((indexer, scale))])[0]
++    assert isinstance(result, MultiPlaneBundle)
++    assert len(result) == 2
++    assert [t.data_ptr() for t in result] == [indexer.data_ptr(), scale.data_ptr()]
++    assert [t.dtype for t in result] == [torch.int8, torch.float32]
++
++
++@pytest.mark.parametrize("entry", [(), (None,)])
++def test_invalid_single_plane_entries_remain_rejected(entry: tuple) -> None:
++    with pytest.raises(ValueError):
++        permute_kv_caches_to_contiguous([entry])
++
++
++def test_singleton_group_initializes_ndr_planes_on_npu() -> None:
++    """Exercise real pointer initialization and NDR descriptors when NPU is available."""
++    if not hasattr(torch, "npu") or not torch.npu.is_available():
++        pytest.skip("Ascend NPU is required")
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=656, num_layers=1, use_gpu=False, use_mla=True
++    )
++    plane = torch.zeros((2, 4, 1, 656), dtype=torch.float16, device="npu")
++    group = SimpleNamespace(
++        layer_indices=[0],
++        shape_desc=SimpleNamespace(nb=2, bs=4, kv_size=1, block_stride_elems=0),
++        dtype=plane.dtype,
++        compress_ratio=1,
++        physical_chunk_size=4,
++    )
++    connector.metadata = SimpleNamespace(
++        chunk_size=4,
++        kv_layer_groups_manager=SimpleNamespace(kv_layer_groups=[group]),
++    )
++    groups = connector.describe_ndr_groups([(plane,)])
++    assert connector.kv_size == 1
++    assert connector.kv_cache_pointers.tolist() == [plane.data_ptr()]
++    assert len(groups) == 1
++    assert len(groups[0].layers[0]) == 1
++    ndr_plane = groups[0].layers[0][0]
++    assert ndr_plane.tensor.data_ptr() == plane.data_ptr()
++    assert ndr_plane.token_bytes == 656 * plane.element_size()
+diff --git a/tests/v1/test_single_scheduler_mixed_kv.py b/tests/v1/test_single_scheduler_mixed_kv.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..83a69b551dea4dbe34c6852ba78924f21af1a46a
+--- /dev/null
++++ b/tests/v1/test_single_scheduler_mixed_kv.py
+@@ -0,0 +1,73 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Mixed layout groups may share one scheduler slot mapping."""
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from lmcache_ascend.v1.npu_connector.npu_connectors import VLLMPagedMemNPUConnectorV2
++from lmcache_ascend.v1.slot_mapping_utils import build_filtered_slot_mappings
++
++Connector = VLLMPagedMemNPUConnectorV2
++
++
++@pytest.mark.parametrize("is_store", [True, False])
++def test_mixed_layout_dispatch_with_one_scheduler_group(is_store):
++    # No NPU launch: verify dispatch and exact metadata passed to the launcher.
++    connector = SimpleNamespace(
++        _is_mixed_format=True,
++        store_stream=object(),
++        load_stream=object(),
++        _has_per_group_transfer_infra=lambda: True,
++        _multi_group_kv_transfer=Mock(),
++    )
++    connector._use_grouped_slot_transfer = (
++        lambda mappings: Connector._use_grouped_slot_transfer(connector, mappings)
++    )
++    slots = (torch.tensor([-1, 7, 8, -1, 12]),)
++    filtered, prefixes = build_filtered_slot_mappings(slots)
++    assert filtered[0].tolist() == [7, 8, 12]
++    assert prefixes[0].tolist() == [0, 0, 1, 2, 2, 3]
++    kwargs = {
++        "slot_mappings_npu_by_group": slots,
++        "filtered_slot_mappings_npu": filtered,
++        "slot_valid_prefix_by_group": prefixes,
++    }
++    memory = object()
++    assert Connector._try_multi_plane_dispatch(
++        connector, memory, 0, 5, kwargs, is_store=is_store,
++        kv_cache_pointers=None, slot_mapping=slots[0],
++    )
++    call = connector._multi_group_kv_transfer.call_args
++    assert call.args == (memory, 0, 5, slots)
++    assert call.kwargs["filtered_slot_mappings_npu"] is filtered
++    assert call.kwargs["slot_valid_prefix_by_group"] is prefixes
++    assert call.kwargs["is_store"] is is_store
++    # Missing grouped metadata must still fail instead of guessing a layout.
++    with pytest.raises(ValueError, match="single-group slot_mapping is invalid"):
++        Connector._try_multi_plane_dispatch(
++            connector, memory, 0, 5, {}, is_store=is_store,
++            kv_cache_pointers=None, slot_mapping=slots[0],
++        )
++
++
++def test_flat_single_scheduler_keeps_flat_dispatch():
++    from lmcache_ascend.v1.kv_format import KVCacheFormat
++
++    connector = SimpleNamespace(
++        _is_mixed_format=False, kv_format=KVCacheFormat.SEPARATE_KV,
++        store_stream=None, load_stream=None,
++        _has_per_group_transfer_infra=lambda: True,
++        _multi_group_kv_transfer=Mock(),
++    )
++    connector._use_grouped_slot_transfer = (
++        lambda mappings: Connector._use_grouped_slot_transfer(connector, mappings)
++    )
++    slots = (torch.tensor([1, 2]),)
++    assert not Connector._try_multi_plane_dispatch(
++        connector, object(), 0, 2, {"slot_mappings_npu_by_group": slots},
++        is_store=True, kv_cache_pointers=None, slot_mapping=slots[0],
++    )
++    connector._multi_group_kv_transfer.assert_not_called()
++    assert connector._use_grouped_slot_transfer((slots[0], slots[0]))
+\ No newline at end of file
