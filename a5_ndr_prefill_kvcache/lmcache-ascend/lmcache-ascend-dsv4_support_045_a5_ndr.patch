@@ -152,6 +152,297 @@ index 7a366731ddd336233b4418ca02dbda6cbc3ff7a7..e34cb48b719eb222bf209c41f32850a5
  #include <cstdint>
  
  /*
+diff --git a/docs/mooncake_ndr_read.md b/docs/mooncake_ndr_read.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee0b8d93794eb3c000d578409ed1325e107637ac
+--- /dev/null
++++ b/docs/mooncake_ndr_read.md
+@@ -0,0 +1,285 @@
++# GLM-5.2 W4A4C8：LMCache 写中转、Mooncake SSD 读直通
++
++## 版本与目标
++
++本实现使用下面的源码基线；模型以 **GLM-5.2 W4A4C8** 为准。
++
++| 仓库 | 基线分支或版本 | 基线提交 |
++| --- | --- | --- |
++| vllm-ascend | `parameter-plane-v0.30.0rc1` | `721310800e0313058eed5d256da628141597478d` |
++| Mooncake | `parameter-task-new` | `af97d647a67a17586ac816804acbc9fde538f682` |
++| LMCache | `v0.4.5` | `a7934b7945f9a305a5cd1ff01e6f735a46ef5298` |
++| LMCache-Ascend | `dsv4_support_045` | `39f2b040dad4b0b8a5b8e0a0f41282b3a700e43c` |
++| kvcache-ops 子模块 | 上述 Ascend 分支锁定版本 | `c3db0eb71c33957941a0b0cbfbc002aea5607796` |
++
++选择该 LMCache-Ascend 分支是因为它与 LMCache v0.4.5 的进程内接口配套，
++并已有多 scheduler group、C8 多 dtype、scale plane 的写入与本地回填实现。
++不能仅按模型名称选择分支，也不能把 GLM 的缓存当作普通等宽 K/V。
++本次根据真实 KV 张量及既有写路径生成描述；没有运行模型验证，也不声称该版本组合已经完成整机适配验证。
++
++- 写：vLLM 分页 NPU KV → 既有 gather 路径 → CPU `MemoryObj` → Mooncake SSD。
++- CPU 缓存命中读：CPU `MemoryObj` → 既有 scatter 算子 → 分页 NPU KV。
++- SSD 命中读：Mooncake NoF SSD → RNIC/NDR → **最终分页 NPU KV**。
++- SSD 命中不申请 KV payload 的 CPU `MemoryObj`，不申请 NPU payload 中转 buffer。
++- PD 保持独立 connector，通过原有超平面 UB 链路传输；SSD 使用原有参数面配置。
++
++## 初始化流程
++
++```mermaid
++flowchart TD
++    A[vLLM 创建 NPU worker / model runner] --> B[加载模型和分配分页 KV]
++    B --> C[MultiConnector.register_kv_caches]
++    C --> D[独立 PD connector 初始化自己的传输引擎]
++    C --> E[LMCacheAscendConnector.register_kv_caches]
++    E --> F[多 spec flatten / bundle 与 KV layer group 元数据]
++    F --> G[LMCacheManager.post_init 初始化 CPU allocator 和 RemoteBackend]
++    G --> H[MooncakestoreConnector.setup 独立 RDMA Store / NoF]
++    H --> I[注册原有 CPU allocator buffer：用于写入]
++    I --> J[configure_mooncake_ndr / describe_ndr_groups]
++    J --> K[核对 C8 plane 顺序、dtype 字节宽度、分页组与源 chunk 大小]
++    K --> L[按底层 storage 去重 register_buffer HBM 基址和字节数]
++    L --> M[保留张量引用；开始接收请求]
++```
++
++`NPUModelRunner.initialize_kv_cache()` 在张量绑定完成后调用 KV transfer group
++的 `register_kv_caches()`。NDR 注册位于这个时点，既不注册模型初始化前的占位地址，
++也不按请求重复注册。`untyped_storage().data_ptr()/nbytes()` 用于注册整个底层分配；
++实际读地址使用各个张量视图的 `data_ptr()`，保留非零 storage offset。
++同一个 pool 的多个张量视图只注册一次。
++
++Store 使用 `MOONCAKE_CONFIG_PATH` 中的 `parameter_direct` 配置。
++启动时检查 Mooncake 编译能力包含 `parameter_direct` 和 `nof`，注册失败会阻止启动。
++P/D 的 Ascend TransferEngine 不传给 Store 的 setup。
++模型张量和权重计算逻辑不需要为此新增 patch。
++
++## 一个或多个请求的 I/O
++
++```mermaid
++sequenceDiagram
++    participant API as vLLM API / Engine
++    participant S as Scheduler / MultiConnector
++    participant W as NPU worker
++    participant L as LMCache engine
++    participant C as LocalCPUBackend
++    participant M as Mooncake Store / NoF SSD
++    participant H as 最终分页 NPU HBM
++    API->>S: tokenized request / 请求批次
++    S->>L: lookup prefix chunks
++    L->>C: 查询 CPU key 是否命中
++    L->>M: 查询远端 key 是否存在（元数据 I/O）
++    S->>S: 分配本次请求的 block IDs / 构造各组 slot_mapping
++    S->>W: 请求元数据、命中长度和分页映射
++    W->>L: start_load_kv → retrieve(tokens, mask, CPU slots)
++    L->>L: process_tokens 重新生成相同 keys / get_block_mapping
++    alt CPU 命中
++        L->>C: batched_get → MemoryObj
++        L->>H: batched_to_gpu → 既有 Ascend scatter 算子
++    else Mooncake 命中
++        L->>L: retrieve_direct → 生成每个 key 的 HBM scatter 地址
++        L->>M: batch_get_into_multi_buffers(keys, ptrs, sizes)
++        M->>H: SSD → RNIC → 已注册的最终 HBM
++        M-->>L: 等待完成后返回每个 key 的字节数或负错误码
++    end
++    L-->>W: 连续成功前缀 ret_mask
++    W->>W: 缺失块上报 vLLM 重算；已完成 KV 供 attention 使用
++```
++
++当前实现沿用 adapter 对请求的循环：**不同请求依次发起读取，一个请求内的多个 chunk
++通过一次 Mooncake batch-get 提交**。Mooncake 内部再并行提交各 key 的 NoF I/O。
++不会把不同请求的 block IDs 或 slot mapping 混在一起。
++一个 native 调用结束之前，其请求的分页地址一直有效。
++
++NDR 在 `_process_tokens_internal()` 选定后端之后发生。
++早先的 scheduler lookup 只决定可能命中的长度，不在此时搬运 KV payload。
++CPU 命中的 chunk 与 SSD 命中的 chunk 可以组成同一请求的连续前缀；
++SSD chunk 不进入 `reordered_chunks`，因此不会再经过 `batched_to_gpu()`。
++SSD 直读也不会向 LMCache CPU 热缓存自动提升该 payload；随后模型正常写回仍按原策略执行。
++
++### PD 在哪里发生
++
++PD 与上述 SSD 读是 `MultiConnector` 的两个子路径。
++PD connector 在 scheduler 侧决定 PD 命中和传输元数据，在 worker 的
++`start_load_kv()/wait_for_layer_load()/save_kv_layer()` 等生命周期中执行自己的收发。
++具体是否按层、是否提前提交，由所选 PD connector 的既有实现决定。
++LMCache 的 `enable_pd` 必须为 false，避免同时启用第二套 LMCache 内部 PD 机制。
++这不会关闭 MultiConnector 中的独立 PD connector。
++
++本改动不把 `mooncake_ndr_read` 作为 PD 参数传入，不替换超平面 UB 引擎，
++也不改变 MultiConnector 对请求命中来源的选择规则。
++保留当前部署中两个子 connector 的顺序与 PD 参数；不能给两个路径同时安排对同一分页区间的无序写入。
++
++## key、slot 与 C8 的字节对应
++
++`ChunkedTokenDatabase.process_tokens()` 用同一 token 前缀、模型/worker/dtype 等 key 信息
++重新生成 chunk key。读复用原有 `request_configs`，不从物理 block ID 计算 key。
++`start/end` 是当前请求中的 token 区间；这些 host 元数据在一次操作中使用，
++不需要随 SSD payload 另存一份物理地址表。
++
++CPU 层的关联在 `hot_cache[key] = MemoryObj` 等后端索引中。
++写远端时传入的是 `key.to_string()`、`MemoryObj.data_ptr` 和 `MemoryObj.get_size()`；
++Mooncake 不接收 Python `MemoryObj` 对象。`save_chunk_meta=false` 时远端 value 为原始 chunk 字节。
++
++各 plane 使用自己的 scheduler group 和 block size：
++
++```text
++slot = slot_mapping[group][token_position]
++block_id, offset_in_block = divmod(slot, plane_block_size)
++dst = plane_view.data_ptr()
++    + (block_id * stride(0) + offset_in_block * stride(1)) * element_size
++```
++
++因此下一次读即使 block ID 改变，只需使用本次 scheduler 的 CPU slot mapping。
++token 在逻辑 chunk 中的位置决定源字节顺序；本次 block/slot 决定目标 HBM 地址。
++连续的物理 token 区间合并成较大的 slice，未连续的 page 直接作为不同 slice。
++不需要先把几个分页 block 拷到一块连续 HBM。
++
++GLM-5.2 W4A4C8 的权重量化 W4A4 不直接决定 KV 字节宽度。
++主 KV 可能已经由 vllm-ascend 打包，indexer KV 和 scale 也可能分为独立 spec；
++本实现保存它们的原始字节，不做解量化或重新量化。
++
++该 vllm-ascend 分支的独立 indexer spec 可导出 `(int8 KV, fp16 scale)`。
++本次还修正了 Ascend adapter 的混合 dtype 分类：这类二元组通过
++`MultiPlaneBundle` 使用按字节的多平面布局，并在 metadata-only permute 时保留该标记。
++否则既有 MLA 分组可能按第一个张量的 dtype 计算总长度，漏算 scale 字节。
++这个修正保持 NPU → CPU → SSD 写路径，同时使保存内容与 NDR 的目标布局一致。
++
++| 既有写 kernel | SSD 源字节顺序 | NDR 构造目标的顺序 |
++| --- | --- | --- |
++| `multi_layer_kv_transfer` 普通路径 | plane → layer → token | 同序遍历各 plane/layer 的最终页 |
++| `multi_layer_kv_transfer_multi_plane` | group → layer → plane → token，plane payload 按 32B 对齐 | 同序生成离散地址，逐 group 检查总字节数 |
++
++`describe_ndr_groups()` 使用已有 pointer/group 初始化结果，区分这两种顺序。
++启动时把每组描述的字节数与 `metadata.get_shapes()/get_dtypes()` 及
++`MooncakestoreConnector.full_chunk_size_bytes` 对比。
++目前要求完整 chunk 且 chunk token 数为 32 的倍数，使 C8 各 plane payload 没有对齐空洞。
++否则全对象 scatter-get 无法跳过源 padding，不能把 padding 写进下一个 KV token。
++
++## 写路径及异步边界
++
++```mermaid
++flowchart LR
++    A[vLLM 分页 KV] --> B[既有 from_gpu / batched_from_gpu]
++    B --> C[按既有策略使用 NPU gather buffer 或直接 gather]
++    C --> D[CPU MemoryObj：chunk 原始字节]
++    D --> E[LocalCPUBackend key 到 MemoryObj 索引]
++    D --> F[StorageManager.batched_put]
++    F --> G[RemoteBackend 提交 coroutine 到后台 event loop]
++    G --> H[executor 中 batch_put_from / put_from]
++    H --> I[Mooncake NoF SSD：replica_num=0 / nof_replica_num=1]
++```
++
++`store_async=true` 控制 Ascend store worker 的后台工作；RemoteBackend 的远端 put
++本身也通过 `run_coroutine_threadsafe()` 提交，再由 executor 调用 Mooncake。
++gather/设备到 CPU 拷贝完成后才把可读的 CPU 内容提交给后端。
++这与“整个写请求在前台等 SSD 完成”不同。
++
++**当前默认后端策略是向配置的可写层提交数据。** 同时配置 CPU 和远端时，
++不能描述为“CPU 满了之后才首次向 SSD 写”。CPU 淘汰后可继续从已写好的 SSD 对象读取；
++具体 admission、store_location 和 allocator 压力仍受原配置控制。
++本改动没有把写变成 NPU 到 SSD 的直通。
++
++NDR 模式下补充了 CPU 对象引用保护：executor 真正完成 native put 后才释放额外引用；
++不使用会提前放弃等待的 Python `wait_for` 包裹这条写路径。
++关闭和 NDR 读与这些 native 写通过 connector 锁协调。
++这是保守的完成时机实现，会使同一 Store 上的读写 I/O 串行进入 native 调用；
++写提交本身仍异步，保留既有 gather 算子和写数据路径；混合 dtype 布局修正见上节。
++关闭时尚未进入 native 的后台写会检测 Store 的关闭标记并失败，避免注销后再提交 I/O；
++缓存关闭不承诺持久化所有排队任务。已经进入 native 的 I/O 必须完成后才能注销。
++
++## 完成、错误与资源释放
++
++```mermaid
++flowchart TD
++    A[SSD key 和目标地址校验] --> B{地址/长度合法?}
++    B -->|否| C[该 chunk 记为 miss]
++    B -->|是| D[等待本设备之前的 NPU 工作完成]
++    D --> E[同步 native scatter get；等待所有在途操作结束]
++    E --> F{返回字节数等于完整 chunk 大小?}
++    F -->|是| G[置 ret_mask 对应区间为 true]
++    F -->|否| C
++    C --> H[截断到最早失败 chunk；上报失败 block，交回 vLLM 重算]
++    G --> I[CPU 命中回填完成后进入 forward]
++    H --> I
++    J[shutdown] --> K[停止 store 提交；connector 锁等待在途 native I/O]
++    K --> L[unregister HBM / CPU buffer]
++    L --> M[关闭 Store；engine 持有的张量引用可随后释放]
++```
++
++参数面分支的 native API 返回**成功读取字节数**，失败返回负错误码；不是成功返回 0。
++本实现只把完整长度视为命中。单 key 失败会截断本请求的连续命中前缀；
++后续已成功写到 HBM 的 chunk 也不对 scheduler 报命中，按原错误恢复机制重算。
++native 调用抛异常时向上抛出，不能把未知完成状态悄悄当普通 miss。
++
++读前使用一次 device synchronize，覆盖前一轮 forward、零页和后台设备拷贝；
++native get 同步返回作为 NDR 完成边界。没有逐 token 的 NPU `.item()` 或槽表回传。
++这是正确性优先的同步点，尚未依据硬件 profiling 缩减为特定 stream/event。
++
++## 配置与交付文件
++
++LMCache 配置示例见 `examples/mooncake_ndr/lmcache.yaml`。
++在现有 GLM 启动脚本中设置：
++
++```bash
++export LMCACHE_CONFIG_FILE=/path/to/LMCache-Ascend/examples/mooncake_ndr/lmcache.yaml
++export MOONCAKE_CONFIG_PATH=/path/to/existing-parameter-direct-nof.json
++```
++
++示例 IP 和 CPU 容量必须按部署修改。Mooncake JSON 继续使用现有参数面设备映射及 NoF
++initiator/SSD 池配置；不要替换为 P/D 的 `ascend` 协议配置。
++关键结构如下，需合并进已有完整配置：
++
++```json
++{
++  "protocol": "rdma",
++  "global_segment_size": "0",
++  "ascend_transfer": {"mode": "parameter_direct"},
++  "parameter_plane": {
++    "schema_version": 1,
++    "network": "rdma",
++    "memory_registration": "ub",
++    "strict_route": true,
++    "devices": {
++      "0": {"rdma_device": "hrn5_0", "rdma_ip": "192.0.2.10"}
++    }
++  }
++}
++```
++
++`mooncake_ndr_read=true` 会显式设置写副本 `replica_num=0`、`nof_replica_num=1`。
++只为 LMCache 远端层使用 NoF SSD 对象；不要在同一缓存命名空间混用旧元数据头、
++压缩 value、不同 KV 布局或其他池的数据。模型、量化布局或 chunk 配置改变后使用干净的缓存空间。
++
++安装顺序为：指定分支 Mooncake 的 NDR/NoF wheel、修改后的 LMCache、修改后的
++LMCache-Ascend，以及指定分支 vllm-ascend。LMCache 安装按 Ascend 原有方式禁用 CUDA 扩展；
++LMCache-Ascend 的 kvcache-ops 子模块必须使用锁定提交。
++本目录不包含可直接部署的二进制 wheel。
++
++| 修改位置 | 作用 |
++| --- | --- |
++| LMCache `v1/cache_engine.py` | 新增默认关闭的 `retrieve_direct` 扩展点，保留 key/前缀失败语义 |
++| LMCache `mooncakestore_connector.py` | HBM 注册、同步 SG get、SSD 副本策略、CPU 写引用及关闭保护 |
++| Ascend `v1/mooncake_ndr.py` | 无 payload buffer 的布局描述、地址规划与读取完成判断 |
++| Ascend `npu_connector/npu_connectors.py` | 从既有写路径导出准确的 group/plane 顺序 |
++| Ascend `multi_spec_flatten.py`、`npu_connector/utils.py` | C8 indexer/scale 混合 dtype 的字节分组及 bundle 标记保持 |
++| Ascend `integration/vllm/vllm_v1_adapter.py` | 注册最终 KV，保留每组 CPU slot mapping |
++| Ascend `v1/cache_engine.py` | 接入 NDR reader；CPU 命中仍走原逻辑 |
++| Ascend `__init__.py` | vllm-ascend 未提供注册名时，由插件注册 `LMCacheAscendConnector` |
++
++vllm-ascend 和 Mooncake 使用上述指定分支既有接口，本次不改 model runner、PD 引擎或底层 NDR 实现。
++指定的 vllm-ascend 分支没有预注册 `LMCacheAscendConnector`，由 LMCache-Ascend
++在加载时补齐。该兼容处理位于插件中，不需要修改 vllm-ascend 的注册表源码。
++
++### 本轮明确边界
++
++支持进程内普通非逐层、完整 chunk、无 token 压缩的分页 KV 和 C8 原始多平面字节。
++“非逐层”是 LMCache 一次存/取整个 chunk 的各层 KV，不是模型只有一层。
++每个 TP worker 都独立取回自己的 key；必须关闭 `save_only_first_rank` 及 worker-0 key alias。
++
++不接受 layerwise/blending、LMCache 内部 PD/P2P、异步加载、partial chunk、
++滑窗/压缩组、state-cache、310P 特殊布局、同一物理层缓冲复用、共享重解释 blob，
++以及既有 kernel 不支持的非紧密分页 stride。上述情况在初始化时报错，
++不会静默退回经 CPU 的 SSD 读。运行期间不能替换 KV 底层分配、切换路由或启用会重新映射 KV 的 sleep。
++
++按本次要求没有运行测试、模型推理、性能测试或文档构建。
++硬件 NDR 可见性、驱动/SDK 组合、NoF 故障恢复及完整 vLLM/LMCache 版本兼容性仍未经过运行验证；
++本文描述的是源码实现与约束，不是整机验证报告。
 diff --git a/examples/mooncake_ndr/lmcache.yaml b/examples/mooncake_ndr/lmcache.yaml
 new file mode 100644
 index 0000000000000000000000000000000000000000..7c0181e7dd0b199a0f236cc14c0198a21de36746
@@ -184,6 +475,43 @@ index 0000000000000000000000000000000000000000..7c0181e7dd0b199a0f236cc14c0198a2
 +  save_chunk_meta: false
 +  save_only_first_rank: false
 +  remote_enable_mla_worker_id_as0: false
+diff --git a/lmcache-ascend-a5-build-fixes.patch b/lmcache-ascend-a5-build-fixes.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4accd34d59959f6b44444753b3939ad5b3b0575
+--- /dev/null
++++ b/lmcache-ascend-a5-build-fixes.patch
+@@ -0,0 +1,31 @@
++diff --git a/setup.py b/setup.py
++index ec18c13..fcf2def 100644
++--- a/setup.py
+++++ b/setup.py
++@@ -166,6 +166,13 @@ def _get_npu_soc():
++                         _soc_version = chip_name
++                     else:
++                         _soc_version = "Ascend" + chip_name
+++                config_dir = Path(_get_ascend_home_path()) / (
+++                    f"{platform.machine()}-linux/data/platform_config"
+++                )
+++                for ini in config_dir.glob("*.ini"):
+++                    if ini.stem.lower() == _soc_version.lower():
+++                        _soc_version = ini.stem
+++                        break
++                 return _soc_version
++         except subprocess.CalledProcessError:
++             continue
++diff --git a/third_party/kvcache-ops/kernels/pac_coder/dec.cpp b/third_party/kvcache-ops/kernels/pac_coder/dec.cpp
++index 2e3aec2..da81dcc 100644
++--- a/third_party/kvcache-ops/kernels/pac_coder/dec.cpp
+++++ b/third_party/kvcache-ops/kernels/pac_coder/dec.cpp
++@@ -240,7 +240,7 @@ __aicore__ inline void PacDecoder::decode(int layer_id, int channel_start_id) {
++     Cast(encs_h, encs, RoundMode::CAST_NONE, bins_per_block);
++ 
++     uint32_t cmp_sz = ceil_32(bins_per_block / 8);
++-    LocalTensor<int8_t> cmp_mask = calcBuf.GetWithOffset<int8_t>(bins_per_block / 8, calc_buf_offset);
+++    LocalTensor<uint8_t> cmp_mask = calcBuf.GetWithOffset<uint8_t>(bins_per_block / 8, calc_buf_offset);
++ 
++     // Detect un-encodeable syms - some symbols are un-encodable, to ensure they don't interfere with decode
++     // set their bin boundaries beyond the max supported value of 256
 diff --git a/lmcache_ascend/__init__.py b/lmcache_ascend/__init__.py
 index bde7e43a6c5651b561472ec0842ae8457b1945be..2c7ccc78aad09694a233f161be3df0a2bdcb26c5 100644
 --- a/lmcache_ascend/__init__.py
@@ -214,6 +542,25 @@ index bde7e43a6c5651b561472ec0842ae8457b1945be..2c7ccc78aad09694a233f161be3df0a2
              return
          KVConnectorFactory._registry[_CONNECTOR_NAME] = lambda: LMCacheAscendConnector
  
+diff --git a/lmcache_ascend/integration/vllm/multi_group_vllm_adapter.py b/lmcache_ascend/integration/vllm/multi_group_vllm_adapter.py
+index fe254159e8a592ec43953c1a133b31c43d68c445..26887ad7a03ebd5fa2c2dc0a434d3166d3015a71 100644
+--- a/lmcache_ascend/integration/vllm/multi_group_vllm_adapter.py
++++ b/lmcache_ascend/integration/vllm/multi_group_vllm_adapter.py
+@@ -789,10 +789,11 @@ class LMCacheConnectorV1ImplMultiGroup(LMCacheConnectorV1Impl):
+         return external
+ 
+     def _apply_allocated_blocks(self, tracker: RequestTracker) -> None:
+-        # New/resumed allocation callbacks contain the complete table. Never
+-        # append them to a previous attempt or to this round's allocation delta.
++        # A nonempty allocation callback provides the full block table.
++        # MultiConnector can send an empty table when another connector owns
++        # the load (or no connector hit). Keep the scheduler's table in that case.
+         blocks = self._allocated_blocks.pop(tracker.req_id, None)
+-        if blocks is not None:
++        if blocks is not None and any(blocks):
+             tracker.allocated_block_ids_by_group = blocks
+             tracker._sync_primary_allocated_block_ids()
+ 
 diff --git a/lmcache_ascend/integration/vllm/multi_spec_flatten.py b/lmcache_ascend/integration/vllm/multi_spec_flatten.py
 index db6f8f1654cd83c2330c31e04284c6ba557360b7..6068894dba5693e40dcc5f35e8bfc11bfed8a138 100644
 --- a/lmcache_ascend/integration/vllm/multi_spec_flatten.py
@@ -236,10 +583,20 @@ index db6f8f1654cd83c2330c31e04284c6ba557360b7..6068894dba5693e40dcc5f35e8bfc11b
  
  def _primary_scheduler_group_for_layer(
 diff --git a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
-index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831e31358bc 100644
+index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc29a17d9f7 100644
 --- a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
 +++ b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
-@@ -247,6 +247,10 @@ class LMCacheAscendConnectorV1Impl(
+@@ -35,6 +35,9 @@ from lmcache_ascend.integration.vllm.state_groups import (
+     select_state_primary,
+     validate_state_config,
+ )
++from lmcache_ascend.v1.npu_connector.npu_connectors import (
++    VLLMPagedMemNPUConnectorV2,
++)
+ from lmcache_ascend.v1.state_cache import StateCache, StateLoadError
+ from lmcache_ascend.v1.state_lookup import cancel_state_lookup
+ from lmcache_ascend.v1.state_transfer import transfer_state
+@@ -247,6 +250,10 @@ class LMCacheAscendConnectorV1Impl(
          if self.state_layouts:
              engine.state_layouts = self.state_layouts
          self._manager.post_init()
@@ -250,19 +607,63 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831
          if self.state_layouts:
              # Storage is created by post_init(), after KV group metadata is ready.
              locations = state_store_locations(engine.storage_manager)
-@@ -276,7 +280,10 @@ class LMCacheAscendConnectorV1Impl(
+@@ -276,19 +283,29 @@ class LMCacheAscendConnectorV1Impl(
              metadata, "native_mm_finished_req_ids", ()
          )
  
 -        if self._num_kv_groups <= 1:
+-            super().start_load_kv(forward_context, **kwargs)
+-            self._mark_failed_p2p_loads_for_recompute()
+-            return
+-
+-        if len(self.kv_caches) == 0:
 +        ndr_enabled = bool(
 +            self.config.get_extra_config_value("mooncake_ndr_read", False)
 +        )
++        if not self.kv_caches:
+             logger.warning(
+                 "Please update LMCacheConnector, "
+                 "use register_kv_caches to init kv_caches"
+             )
+             self._init_kv_caches_from_forward_context(forward_context)
+ 
+-        metadata = self._parent._get_connector_metadata()
++        kvcaches = list(self.kv_caches.values())
++        engine = self.lmcache_engine
++        gpu_connector = getattr(engine, "gpu_connector", None)
 +        if self._num_kv_groups <= 1 and not ndr_enabled:
-             super().start_load_kv(forward_context, **kwargs)
-             self._mark_failed_p2p_loads_for_recompute()
++            # A single scheduler block table can address multiple KV formats.
++            if not (
++                isinstance(gpu_connector, VLLMPagedMemNPUConnectorV2)
++                and gpu_connector.requires_grouped_slot_mappings(kvcaches)
++            ):
++                super().start_load_kv(forward_context, **kwargs)
++                self._mark_failed_p2p_loads_for_recompute()
++                return
++
+         assert isinstance(metadata, LMCacheConnectorMetadata)
+ 
+         if getattr(self, "state_layouts", ()):
+@@ -311,16 +328,14 @@ class LMCacheAscendConnectorV1Impl(
+                 self._unpin_save_requests(metadata)
              return
-@@ -383,9 +390,11 @@ class LMCacheAscendConnectorV1Impl(
+ 
+-        assert len(self.kv_caches) > 0
+-        kvcaches = list(self.kv_caches.values())
++        assert kvcaches
+ 
+         attn_metadata = forward_context.attn_metadata
+         if attn_metadata is None:
+             logger.debug("In connector.start_load_kv, but the attn_metadata is None")
+             return
+ 
+-        assert self.lmcache_engine is not None
+-        gpu_connector = self.lmcache_engine.gpu_connector
++        assert engine is not None and gpu_connector is not None
+         self.layerwise_retrievers = []
+ 
+         for idx, request in enumerate(metadata.requests):
+@@ -383,9 +398,11 @@ class LMCacheAscendConnectorV1Impl(
                  "request_configs": request.request_configs,
                  "req_id": request.req_id,
              }
@@ -277,7 +678,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831
              if filtered_slot_mappings_npu is not None:
                  retrieve_kwargs["filtered_slot_mappings_npu"] = (
                      filtered_slot_mappings_npu
-@@ -768,7 +777,10 @@ class LMCacheAscendConnectorV1Impl(
+@@ -768,7 +785,10 @@ class LMCacheAscendConnectorV1Impl(
                  # Re-derive how many leading tokens are *already local* and, if
                  # a remote-loaded prefix is missing locally, persist it into the
                  # local backend so later hits stay local.
@@ -289,7 +690,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831
                  # lmcache-ascend end ----------------------------------------
  
                  if (
-@@ -887,11 +899,9 @@ class LMCacheAscendConnectorV1Impl(
+@@ -887,11 +907,9 @@ class LMCacheAscendConnectorV1Impl(
                      "ordering_event": ordering_event,
                      "slot_mapping_npu": slot_mapping_npu,
                  }
@@ -304,11 +705,35 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..719b18e0c28d4c219f12ce4889302831
                  if filtered_slot_mappings_npu is not None:
                      store_kwargs["filtered_slot_mappings_npu"] = (
                          filtered_slot_mappings_npu
+@@ -1080,6 +1098,10 @@ class LMCacheAscendConnectorV1Impl(
+                 # Some runner paths report finished before wait_for_save; keep
+                 # failed IDs until that final save opportunity has been skipped.
+                 self._finished_state_loads.update(finished_req_ids)
++        if self.kv_role == "kv_consumer":
++            # request_finished() releases consumer blocks immediately. A send
++            # completion here would ask the scheduler to free them a second time.
++            return None, None
+         query_req_ids = set(finished_req_ids)
+         if not self._wait_for_save_done:
+             # NOTE (gingfung): The is a workaround logic for the case
 diff --git a/lmcache_ascend/v1/cache_engine.py b/lmcache_ascend/v1/cache_engine.py
-index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675282bf120 100644
+index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca999170967ebb17e6 100644
 --- a/lmcache_ascend/v1/cache_engine.py
 +++ b/lmcache_ascend/v1/cache_engine.py
-@@ -34,6 +34,7 @@ from lmcache_ascend.v1.gdn_async_store import (
+@@ -23,6 +23,12 @@ from lmcache.v1.config import LMCacheEngineConfig
+ from lmcache.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
+ from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
+ from lmcache.v1.metadata import LMCacheMetadata
++from lmcache.v1.storage_backend.connector.instrumented_connector import (
++    InstrumentedRemoteConnector,
++)
++from lmcache.v1.storage_backend.connector.mooncakestore_connector import (
++    MooncakestoreConnector,
++)
+ from lmcache.v1.token_database import TokenDatabase
+ import torch
+ 
+@@ -34,6 +40,7 @@ from lmcache_ascend.v1.gdn_async_store import (
      wait_pending,
  )
  from lmcache_ascend.v1.memory_management import is_multi_group_memory_obj
@@ -316,11 +741,26 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675
  from lmcache_ascend.v1.state_cache import StateCache
  from lmcache_ascend.v1.storage_backend.pd.handoff import (
      split_pd_handoff_request_config,
-@@ -100,11 +101,12 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -100,11 +107,27 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
              broadcast_fn,
              broadcast_object_fn,
          )
 +        self.mooncake_ndr_reader: Optional[MooncakeNDRReader] = None
++        self._nof_read_batch_chunks = 0
++        if (
++            config.get_extra_config_value("mooncake_nof_only", False)
++            and not config.get_extra_config_value("mooncake_ndr_read", False)
++            and not self.save_only_first_rank
++            and not config.enable_pd
++        ):
++            batch_chunks = config.get_extra_config_value(
++                "mooncake_nof_read_batch_chunks", 16
++            )
++            if type(batch_chunks) is not int or batch_chunks < 0:
++                raise ValueError(
++                    "mooncake_nof_read_batch_chunks must be a nonnegative integer"
++                )
++            self._nof_read_batch_chunks = batch_chunks
          self.is_store_async = self.config.store_async
          self._store_queue_maxsize = max(0, int(self.config.store_async_max_queue_size))
 +        self._store_queue: Optional[queue.Queue] = None
@@ -331,7 +771,7 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675
              self._store_lock = threading.Lock()
              self._store_cv = threading.Condition(self._store_lock)
  
-@@ -134,6 +136,25 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -134,6 +157,100 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
          self._init_gdn_async_store()
          self._gdn_transfer_lock = threading.RLock()
  
@@ -349,27 +789,103 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675
 +        blocks: List[Tuple[CacheEngineKey, int, int]],
 +        **kwargs: Any,
 +    ) -> Optional[List[int]]:
-+        """Bypass MemoryObj allocation and scatter kernels for Mooncake SSD hits."""
-+        if self.mooncake_ndr_reader is None:
++        """Place Mooncake hits in KV pages via NDR or bounded DDR staging."""
++        if self.mooncake_ndr_reader is not None:
++            return self.mooncake_ndr_reader.retrieve(location, blocks, **kwargs)
++        if not self._nof_read_batch_chunks or self.storage_manager is None:
 +            return None
-+        return self.mooncake_ndr_reader.retrieve(location, blocks, **kwargs)
++        backend = self.storage_manager.storage_backends.get(location)
++        connector = getattr(backend, "connection", None)
++        if isinstance(connector, InstrumentedRemoteConnector):
++            connector = connector.getWrappedConnector()
++        if not isinstance(connector, MooncakestoreConnector):
++            return None
++        return self._retrieve_staged_nof(
++            location, blocks, connector.single_token_size, **kwargs
++        )
++
++    def _retrieve_staged_nof(
++        self,
++        location: str,
++        blocks: List[Tuple[CacheEngineKey, int, int]],
++        bytes_per_token: int,
++        **kwargs: Any,
++    ) -> List[int]:
++        """Scatter one SSD read window before borrowing DDR for the next."""
++        assert self.storage_manager is not None and self.gpu_connector is not None
++        sizes: List[int] = []
++        window = self._nof_read_batch_chunks
++        while len(sizes) < len(blocks):
++            batch = blocks[len(sizes) : len(sizes) + window]
++            read_start = time.monotonic()
++            objects = self.storage_manager.batched_get(
++                keys=[key for key, _, _ in batch], location=location
++            )
++            try:
++                if len(objects) != len(batch):
++                    raise ValueError(
++                        "Mooncake staged read returned an invalid result count"
++                    )
++                ready = []
++                starts, ends = [], []
++                for (key, start, end), obj in zip(batch, objects, strict=True):
++                    if obj is None or obj.get_size() != (end - start) * bytes_per_token:
++                        break
++                    ready.append(obj)
++                    starts.append(start)
++                    ends.append(end)
++                if not ready:
++                    key, start, end = batch[0]
++                    logger.warning(
++                        "Mooncake staged read stopped: req_id=%s location=%s "
++                        "tokens=[%d,%d) key=%s completed=%d/%d window=%d "
++                        "first_bytes=%d read_ms=%.1f",
++                        self._get_req_id(kwargs),
++                        location,
++                        start,
++                        end,
++                        key.to_string(),
++                        len(sizes),
++                        len(blocks),
++                        len(batch),
++                        objects[0].get_size() if objects[0] is not None else 0,
++                        (time.monotonic() - read_start) * 1000,
++                    )
++                    break
++                try:
++                    self.gpu_connector.batched_to_gpu(ready, starts, ends, **kwargs)
++                except BaseException:
++                    # A failed scatter can already have enqueued H2D copies.
++                    self.gpu_connector.load_stream.synchronize()
++                    raise
++                sizes.extend(obj.get_size() for obj in ready)
++                # Retry the first gap after releasing this batch. If DDR was
++                # scarce, subsequent windows fit the capacity just observed.
++                if len(ready) < len(batch):
++                    window = len(ready)
++            finally:
++                for obj in objects:
++                    if obj is not None:
++                        obj.ref_count_down()
++        return sizes + [0] * (len(blocks) - len(sizes))
 +
      def _is_pd_receiver(self) -> bool:
          config = getattr(self, "config", None)
          return bool(
-@@ -1471,7 +1492,10 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -1471,7 +1588,11 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
                              break
                          time.sleep(0.01)
                  if self._store_worker_thread is not None:
 -                    self._store_worker_thread.join(timeout=10)
-+                    # NDR owns final page registrations: do not release them or
-+                    # the CPU allocator while a store worker still gathers KV.
-+                    ndr = self.config.get_extra_config_value("mooncake_ndr_read", False)
-+                    self._store_worker_thread.join(timeout=None if ndr else 10)
++                    # NoF must finish gathering KV before the allocators close.
++                    nof = self.config.get_extra_config_value(
++                        "mooncake_ndr_read", False
++                    ) or self.config.get_extra_config_value("mooncake_nof_only", False)
++                    self._store_worker_thread.join(timeout=None if nof else 10)
                      if self._store_worker_thread.is_alive():
                          logger.warning(
                              "Ascend store worker did not stop within 10s; "
-@@ -1486,4 +1510,8 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -1486,4 +1607,19 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
          with self._engine_state_lock:
              for lookup_id in list(getattr(self, "_state_lookup_selections", {})):
                  release_engine_selection(self, lookup_id)
@@ -377,6 +893,17 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..8eea3c2836f9cffbd08fb648e7804675
 +            # StorageManager closes CPU backends before remote backends. Close
 +            # registered native I/O first so its CPU/HBM sources remain valid.
 +            self.mooncake_ndr_reader.close()
++        elif self.storage_manager is not None and self.config.get_extra_config_value(
++            "mooncake_nof_only", False
++        ):
++            # Drain and unregister the LMCache DDR before StorageManager closes
++            # the local allocator.
++            for backend in self.storage_manager.storage_backends.values():
++                connection = getattr(backend, "connection", None)
++                if isinstance(connection, InstrumentedRemoteConnector):
++                    connection = connection.getWrappedConnector()
++                if isinstance(connection, MooncakestoreConnector):
++                    connection.close_direct_io()
          super().close()
 diff --git a/lmcache_ascend/v1/kv_format.py b/lmcache_ascend/v1/kv_format.py
 index 777fb3ad565e78718b722cfef40b945e60edee2a..2043970c25448263470c5842d22fae581e13e993 100644
@@ -748,7 +1275,7 @@ index 0000000000000000000000000000000000000000..2dabb1352905389db331f3b5daaaa825
 +                    logger.warning("Mooncake NDR chunk read failed or short: %s", count)
 +        return results
 diff --git a/lmcache_ascend/v1/npu_connector/npu_connectors.py b/lmcache_ascend/v1/npu_connector/npu_connectors.py
-index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04631b972d 100644
+index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b62d0bf23c 100644
 --- a/lmcache_ascend/v1/npu_connector/npu_connectors.py
 +++ b/lmcache_ascend/v1/npu_connector/npu_connectors.py
 @@ -32,6 +32,7 @@ from lmcache_ascend.v1.kv_layer_groups import (
@@ -857,11 +1384,45 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04
      def ensure_kv_layer_groups(self, kv_caches: List[torch.Tensor]) -> None:
          """Build ``metadata.kv_layer_groups_manager`` for allocation sizing.
  
-@@ -1198,7 +1283,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
-                 tuple_lens.add(len(entry))
-             else:
-                 tuple_lens.add(0)
+@@ -1154,6 +1239,26 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+             len(group_pointers),
+         )
+ 
++    def requires_grouped_slot_mappings(self, kv_caches: List[torch.Tensor]) -> bool:
++        """Report whether the given KV layout needs per-group slot mappings.
++
++        The adapter calls this before DDR retrieval. Detect the layout from
++        kv_caches on the first load, while NPU pointer tables are still lazy.
++        """
++        if self.kv_format != KVCacheFormat.UNDEFINED:
++            return self._is_mixed_format
++        kv_format = KVCacheFormat.detect(kv_caches, use_mla=self.use_mla)
++        return kv_format == KVCacheFormat.MULTI_PLANE_KV or len(
++            self._kv_entry_lengths(kv_caches)
++        ) > 1
++
++    @staticmethod
++    def _kv_entry_lengths(kv_caches: List[torch.Tensor]) -> set[int]:
++        return {
++            len(entry) if isinstance(entry, (tuple, list)) else 0
++            for entry in kv_caches
++        }
++
+     def _needs_per_group_pointers(self, kv_caches: List[torch.Tensor]) -> bool:
+         """True when store/retrieve uses per-group pointer tables."""
+         if self._is_mixed_format or self.kv_format == KVCacheFormat.DSA_C8_KV:
+@@ -1192,13 +1297,12 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+                 "Unable to determine the format of input kv_caches."
+             )
+ 
+-        tuple_lens = set()
+-        for entry in kv_caches:
+-            if isinstance(entry, (tuple, list)):
+-                tuple_lens.add(len(entry))
+-            else:
+-                tuple_lens.add(0)
 -        self._is_mixed_format = len(tuple_lens) > 1
++        tuple_lens = self._kv_entry_lengths(kv_caches)
 +        # MULTI_PLANE_KV has no fixed flat-table stride, even when every
 +        # layer has the same tuple length (e.g. indexer-only mixed dtypes).
 +        self._is_mixed_format = (
@@ -870,7 +1431,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04
  
          if self._is_mixed_format:
              logger.info(
-@@ -1248,7 +1337,9 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1248,7 +1352,9 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
                  len(pointers_list), dtype=torch.int64, device="cpu"
              )
          elif self.kv_format == KVCacheFormat.SEPARATE_KV:
@@ -881,7 +1442,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04
                  self.kv_size = 1
                  flat_layer_count = len(kv_caches)
                  if self.num_layers != flat_layer_count:
-@@ -1593,6 +1684,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1593,6 +1699,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
              and len(self.group_kv_cache_pointers) > 0
          )
  
@@ -896,7 +1457,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04
      def _ensure_mp_launch_meta_for_batch(
          self,
          starts: Sequence[int],
-@@ -1620,6 +1719,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1620,6 +1734,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          self._initialize_pointers(kvcaches)
          if not self._has_per_group_transfer_infra():
              return
@@ -905,7 +1466,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..a1eca9927b8767db2261049885797c04
          chunk_ranges = list(dict.fromkeys(zip(starts, ends, strict=True)))
          kwargs["mp_launch_meta"] = build_mp_launch_meta(
              self,
-@@ -1652,7 +1753,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1652,7 +1768,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          stream = self.store_stream if is_store else self.load_stream
          slot_mappings = kwargs.get("slot_mappings_npu_by_group")
  
@@ -1031,74 +1592,169 @@ index ec18c13b6a991c340f48699a270f45e44bbb836c..d5e061bb6ae1659b69b29621182d8f09
      raise RuntimeError(
          "No available NPU found, please check npu-smi info or set `SOC_VERSION`"
      )
-diff --git a/tests/v1/test_host_mmap_allocator.py b/tests/v1/test_host_mmap_allocator.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..2a597044e1b3643132d61101fb3234af2a1310cc
---- /dev/null
-+++ b/tests/v1/test_host_mmap_allocator.py
-@@ -0,0 +1,61 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Hardware smoke tests for the opt-in mmap host allocator.
+diff --git a/tests/host/test_gdn_mm_bypass.py b/tests/host/test_gdn_mm_bypass.py
+index 01794d9252f244aa573c4b80e99973a4dd2dc8ce..26d7e73112a0314aafb5f1762ce58e226ee26d45 100644
+--- a/tests/host/test_gdn_mm_bypass.py
++++ b/tests/host/test_gdn_mm_bypass.py
+@@ -110,7 +110,11 @@ def worker(rank):
+             "request_finished",
+             "request_finished_all_groups",
+         },
+-        {"logger": Mock(), "LMCacheConnectorMetadata": Metadata},
++        {
++            "logger": Mock(),
++            "LMCacheConnectorMetadata": Metadata,
++            "VLLMPagedMemNPUConnectorV2": type("PagedConnector", (), {}),
++        },
+         Upstream,
+         optional={"_get_finished_sync"},
+     )
+@@ -118,6 +122,9 @@ def worker(rank):
+     obj.lmcache_engine = NS(
+         lookup_unpin=Mock(), get_finished_stores=Mock(side_effect=lambda ids: set(ids))
+     )
++    obj.kv_role = "kv_both"
++    obj.config = NS(get_extra_config_value=lambda _, default: default)
++    obj.kv_caches = {"attn": object()}
+     obj._wait_for_save_done = True
+     obj._failed_state_loads = set()
+     obj._finished_state_loads = set()
+@@ -204,6 +211,24 @@ class MultimodalBypassTest(unittest.TestCase):
+                 for call in obj.lmcache_engine.lookup_unpin.call_args_list:
+                     self.assertNotEqual(call.args[0], "image")
+ 
++    def test_consumer_with_async_store_config_does_not_report_send_ack(self):
++        for wait_for_save_done in (False, True):
++            with self.subTest(wait_for_save_done=wait_for_save_done):
++                obj = worker(0)
++                obj.kv_role = "kv_consumer"
++                obj.store_async = True
++                obj._wait_for_save_done = wait_for_save_done
++                obj._failed_state_loads = {"done"}
++                obj._parent = NS(_get_connector_metadata=lambda: Metadata())
 +
-+Run on a dedicated NPU with the rebuilt native extension.
-+These tests do not validate NIC MR registration or SPDK SSD transfers.
-+"""
-+import ctypes
++                self.assertEqual(obj.get_finished({"done"}), (None, None))
++                obj.lmcache_engine.get_finished_stores.assert_not_called()
++                obj.lmcache_engine.lookup_unpin.assert_called_once_with("done")
++                if wait_for_save_done:
++                    self.assertEqual(obj._failed_state_loads, set())
++                else:
++                    self.assertEqual(obj._finished_state_loads, {"done"})
 +
-+import pytest
-+import torch
-+
-+pytest.importorskip("torch_npu")
-+from lmcache_ascend import c_ops
-+
-+pytestmark = pytest.mark.skipif(
-+    not torch.npu.is_available(), reason="requires an Ascend NPU"
+     def test_image_only_completion_has_no_transfer_ack(self):
+         obj = worker(0)
+         obj._state_mm_native_finished_req_ids = {"image"}
+diff --git a/tests/v1/conftest_ds4.py b/tests/v1/conftest_ds4.py
+index c8405cec070fd868af5a5a5b3d2587c6a443f6b1..f6519322b5d6275a80dcaac8ba4bcd9cee0f483c 100644
+--- a/tests/v1/conftest_ds4.py
++++ b/tests/v1/conftest_ds4.py
+@@ -579,6 +579,7 @@ def make_ascend_adapter_for_load(*, num_kv_groups: int = DS4_NUM_SCHEDULER_GROUP
+     mock_engine.gpu_connector = mock_gpu_connector
+     mock_engine.retrieve.return_value = torch.ones(DS4_CHUNK_SIZE, dtype=torch.bool)
+     adapter._manager = SimpleNamespace(lmcache_engine=mock_engine)
++    adapter.config = SimpleNamespace(get_extra_config_value=lambda _, default: default)
+     adapter._parent = MagicMock()
+     return adapter
+ 
+diff --git a/tests/v1/test_cache_engine_retrieve.py b/tests/v1/test_cache_engine_retrieve.py
+index 5310a352f3c58215b990b61b779437c51eeb659a..2b42c89ab9e8c361816a51de28c03f702c4bc334 100644
+--- a/tests/v1/test_cache_engine_retrieve.py
++++ b/tests/v1/test_cache_engine_retrieve.py
+@@ -7,6 +7,11 @@ from types import SimpleNamespace
+ from unittest.mock import Mock
+ 
+ # Third Party
++from lmcache.utils import CacheEngineKey
++from lmcache.v1.storage_backend.connector.mooncakestore_connector import (
++    MooncakestoreConnector,
 +)
++import pytest
+ import torch
+ 
+ # First Party
+@@ -69,3 +74,82 @@ def test_retrieve_loads_cache_to_gpu_in_normal_mode():
+     assert torch.all(result)
+     memory_obj_0.ref_count_down.assert_called_once_with()
+     memory_obj_1.ref_count_down.assert_called_once_with()
 +
 +
-+@pytest.mark.parametrize("allocator", ["acl", "mmap"])
-+def test_host_allocator_copy_and_free_after_env_change(monkeypatch, allocator):
-+    torch.npu.set_device(0)
-+    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", allocator)
-+    size = 4 * 1024 * 1024
-+    ptr = c_ops.alloc_pinned_ptr(size, 0)
-+    host = None
-+    raw = None
-+    try:
-+        alias = c_ops.get_device_ptr(ptr)
-+        assert alias != 0
-+        assert c_ops.get_device_ptr(ptr + 4096) == alias + 4096
-+        if allocator == "mmap":
-+            with open("/proc/self/maps") as maps:
-+                mapping = next(
-+                    line for line in maps
-+                    if int(line.split("-")[0], 16) <= ptr
-+                    < int(line.split("-")[1].split()[0], 16)
-+                )
-+            assert "/dev/" not in mapping
-+        raw = (ctypes.c_uint8 * size).from_address(ptr)
-+        host = torch.frombuffer(raw, dtype=torch.uint8)
-+        host.fill_(37)
-+        device = host.to("npu", non_blocking=True)
-+        torch.npu.synchronize()
-+        assert torch.equal(device.cpu(), host)
-+        # Free must use allocation provenance even if the option changes.
-+        monkeypatch.setenv(
-+            "LMCACHE_ASCEND_CPU_ALLOCATOR",
-+            "acl" if allocator == "mmap" else "mmap",
++@pytest.mark.parametrize("fault", [None, "miss", "short", "timeout", "scatter"])
++def test_nof_staged_retrieve_reuses_ddr_and_stops_at_first_gap(fault):
++    engine = object.__new__(AscendLMCacheEngine)
++    engine.is_healthy = lambda: True
++    engine._is_passive = lambda: False
++    engine._log_kvcache_for_check = lambda **kwargs: None
++    engine.stats_monitor = SimpleNamespace(
++        on_retrieve_request=lambda _: _RetrieveStats(), on_retrieve_finished=Mock()
++    )
++    engine.async_loading = engine.save_only_first_rank = False
++    engine.remove_after_retrieve = False
++    engine.mooncake_ndr_reader = None
++    engine._nof_read_batch_chunks = 16
++    engine.config = SimpleNamespace(enable_pd=False)
++    keys = [CacheEngineKey("test", 1, 0, i, torch.uint8) for i in range(341)]
++    engine.lookup_pins = {"cold": {"RemoteBackend": keys}}
++    engine.token_database = SimpleNamespace(
++        process_tokens=lambda **kwargs: (
++            (256 * i, 256 * (i + 1), key) for i, key in enumerate(keys)
 +        )
-+    finally:
-+        torch.npu.synchronize()
-+        del host, raw
-+        c_ops.free_pinned_ptr(ptr)
-+    assert c_ops.get_device_ptr(ptr) == 0
++    )
++    connector = Mock(spec=MooncakestoreConnector)
++    connector.single_token_size = 1
++    live, copied, batches = set(), [], []
++    slot_groups = (object(),)
++    drain = Mock()
 +
++    def read(keys, location):
++        assert location == "RemoteBackend"
++        assert not live  # Previous H2D window returned its DDR before this call.
++        batches.append(len(keys))
++        results = []
++        for i, key in enumerate(keys):
++            idx = key.chunk_hash
++            if (fault == "miss" and idx == 20) or fault == "timeout" or i >= 3:
++                results.append(None)
++                continue
++            live.add(idx)
++            size = 128 if fault == "short" and idx == 20 else 256
++            results.append(
++                SimpleNamespace(
++                    get_size=lambda n=size: n,
++                    ref_count_down=lambda n=idx: live.remove(n),
++                )
++            )
++        return results
 +
-+def test_mmap_rejects_empty_allocation(monkeypatch):
-+    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", "mmap")
-+    with pytest.raises(RuntimeError, match="greater than zero"):
-+        c_ops.alloc_pinned_ptr(0, 0)
-\ No newline at end of file
++    def scatter(objs, starts, ends, **kwargs):
++        assert kwargs["slot_mappings_npu_by_group"] is slot_groups
++        assert all(end - start == 256 for start, end in zip(starts, ends, strict=True))
++        indices = [start // 256 for start in starts]
++        assert set(indices) <= live
++        if fault == "scatter":
++            raise RuntimeError("scatter failed")
++        copied.extend(indices)
++
++    engine.storage_manager = SimpleNamespace(
++        storage_backends={"RemoteBackend": SimpleNamespace(connection=connector)},
++        batched_get=read,
++    )
++    engine.gpu_connector = SimpleNamespace(
++        batched_to_gpu=scatter, load_stream=SimpleNamespace(synchronize=drain)
++    )
++    tokens = range(len(keys) * 256)
++    kwargs = {"req_id": "cold", "slot_mappings_npu_by_group": slot_groups}
++    if fault == "scatter":
++        with pytest.raises(RuntimeError, match="scatter failed"):
++            engine.retrieve(tokens, **kwargs)
++        drain.assert_called_once_with()
++    else:
++        mask = engine.retrieve(tokens, **kwargs)
++        count = {None: 341, "miss": 20, "short": 20, "timeout": 0}[fault]
++        assert mask[: count * 256].all() and not mask[count * 256 :].any()
++        assert copied == list(range(count))
++        drain.assert_not_called()
++    assert batches[0] == 16 and all(n <= 3 for n in batches[1:])
++    assert not live
 diff --git a/tests/v1/test_kv_layer_groups_npu.py b/tests/v1/test_kv_layer_groups_npu.py
 index 46a82e1266b5c67ec3cff8d661179bafdb06fd6d..7227254ef8120cd8bbede3966227c16946596343 100644
 --- a/tests/v1/test_kv_layer_groups_npu.py
@@ -1210,6 +1866,140 @@ index 46a82e1266b5c67ec3cff8d661179bafdb06fd6d..7227254ef8120cd8bbede3966227c169
 +    assert writer_sizes == ndr_sizes
 +    assert ndr_sizes == ([132 * 256, 656 * 256] if with_mla else [132 * 256])
 +    assert connector.per_group_params[0]["per_plane_hidden_dim_bytes"] == [128, 4]
+diff --git a/tests/v1/test_multi_group_vllm_adapter.py b/tests/v1/test_multi_group_vllm_adapter.py
+index 11155e5eec9fdb8b4d355918846c68caef582d38..233d8f31972c8d98914babd0395e2817ac385e92 100644
+--- a/tests/v1/test_multi_group_vllm_adapter.py
++++ b/tests/v1/test_multi_group_vllm_adapter.py
+@@ -650,6 +650,78 @@ def test_request_tracker_from_new_request(
+     assert len(tracker.token_ids) == 32
+ 
+ 
++def test_chunked_prefill_keeps_scheduler_blocks_after_empty_alloc_callback() -> None:
++    adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
++    adapter.kv_role = "kv_producer"
++    adapter.force_skip_save = False
++    adapter.lookup_client = SimpleNamespace(clear_lookup_status=lambda _: None)
++    adapter.config = SimpleNamespace(priority_limit=None, save_decode_cache=False)
++    adapter._num_kv_groups = 2
++    adapter._block_sizes_by_group = (128, 128)
++    adapter._compress_ratios_by_group = (1, 1)
++    adapter._sliding_window_size_by_group = None
++    adapter._state_primary_kv_group_idx = None
++    adapter._state_speculative_blocks_by_group = (0, 0)
++    adapter._lmcache_chunk_size = 256
++    adapter._discard_partial_chunks = True
++    adapter._requests_priority = {}
++    adapter._request_trackers = {}
++    adapter._unfinished_requests = {}
++    adapter._allocated_blocks = {}
++    adapter.load_specs = {}
++
++    req_id = "long-prefill"
++    step_tokens = 16384
++    first_blocks = (list(range(1, 129)), list(range(513, 641)))
++    next_blocks = (list(range(129, 257)), list(range(641, 769)))
++    prompt = list(range(3 * step_tokens))
++    request = SimpleNamespace(
++        request_id=req_id,
++        req_id=req_id,
++        num_computed_tokens=0,
++        prompt_token_ids=prompt,
++        all_token_ids=prompt,
++        sampling_params=None,
++        block_ids=first_blocks,
++    )
++    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([], []))
++    adapter.update_state_after_alloc(request, 0, blocks=empty_blocks)
++    first_meta = adapter.build_connector_meta(
++        SimpleNamespace(
++            finished_req_ids=set(),
++            scheduled_new_reqs=[request],
++            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
++            num_scheduled_tokens={req_id: step_tokens},
++        )
++    )
++
++    request.num_computed_tokens = step_tokens
++    second_meta = adapter.build_connector_meta(
++        SimpleNamespace(
++            finished_req_ids=set(),
++            scheduled_new_reqs=[],
++            scheduled_cached_reqs=SimpleNamespace(
++                req_ids=[req_id],
++                resumed_req_ids=set(),
++                new_block_ids=[next_blocks],
++                num_computed_tokens=[step_tokens],
++            ),
++            num_scheduled_tokens={req_id: step_tokens},
++        )
++    )
++
++    (first,) = first_meta.requests
++    (second,) = second_meta.requests
++    assert first.allocated_block_ids_by_group == first_blocks
++    assert first.save_spec.can_save
++    assert second.save_spec.can_save
++    assert second.save_spec.skip_leading_tokens == step_tokens
++    for group, (prefix, tail) in enumerate(zip(first_blocks, next_blocks, strict=True)):
++        assert second.allocated_block_ids_by_group[group] == prefix + tail
++        expected = torch.arange(prefix[0] * 128, (tail[-1] + 1) * 128)
++        assert torch.equal(second.get_slot_mapping(group), expected)
++
++
+ def _make_record_failed_blocks_adapter(*, block_size: int = 128):
+     adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
+     adapter._block_size = block_size
+diff --git a/tests/v1/test_npu_connector_multi_group_load.py b/tests/v1/test_npu_connector_multi_group_load.py
+index 85a80a484c597bf6a4215028545e6b06a4ec0bd3..de50c5cd874d814d1d0c0fb6aaa69a744d19e6f5 100644
+--- a/tests/v1/test_npu_connector_multi_group_load.py
++++ b/tests/v1/test_npu_connector_multi_group_load.py
+@@ -69,6 +69,46 @@ def test_start_load_kv_single_group_delegates_to_super() -> None:
+         mock_super.assert_called_once()
+ 
+ 
++def test_start_load_kv_mixed_layout_with_one_scheduler_group() -> None:
++    """Cold DDR reads require grouped slots even before NPU pointers exist."""
++    if not npu_available():
++        pytest.skip("NPU not available")
++    # First Party
++    from lmcache_ascend.v1.kv_format import KVCacheFormat
++    from lmcache_ascend.v1.npu_connector.npu_connectors import (
++        VLLMPagedMemNPUConnectorV2,
++    )
++    from lmcache_ascend.v1.slot_mapping_utils import build_filtered_slot_mappings
++
++    adapter = make_ascend_adapter_for_load(num_kv_groups=1)
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=16, num_layers=2, use_mla=True
++    )
++    adapter.lmcache_engine.gpu_connector = connector
++    plane = torch.zeros(2, 4, 16)
++    adapter.kv_caches = {"layout_a": (plane,), "layout_b": (plane, plane)}
++    assert connector.kv_format == KVCacheFormat.UNDEFINED
++
++    request = make_load_req_meta(num_kv_groups=1, primary_kv_group_idx=0)
++    request.filtered_slot_by_group, request.slot_valid_prefix_by_group = (
++        build_filtered_slot_mappings(request.slot_mappings_by_group)
++    )
++    adapter._parent._get_connector_metadata.return_value = LMCacheConnectorMetadata(
++        requests=[request]
++    )
++
++    adapter.start_load_kv(make_forward_context())
++
++    adapter.lmcache_engine.retrieve.assert_called_once()
++    kwargs = adapter.lmcache_engine.retrieve.call_args.kwargs
++    (slots,) = kwargs["slot_mappings_npu_by_group"]
++    (filtered_slots,) = kwargs["filtered_slot_mappings_npu"]
++    assert kwargs["slot_mapping"] is slots
++    assert torch.equal(slots.cpu(), request.slot_mapping)
++    assert torch.equal(filtered_slots.cpu(), request.filtered_slot_by_group[0])
++    assert kwargs["slot_valid_prefix_by_group"] is request.slot_valid_prefix_by_group
++
++
+ def test_start_load_kv_skips_requests_without_load_spec() -> None:
+     if not npu_available():
+         pytest.skip("NPU not available")
 diff --git a/tests/v1/test_npu_connector_utils.py b/tests/v1/test_npu_connector_utils.py
 index c1ff1034e8a99be5cd2c0de15c9a0d8d01c52e92..9e2d3fe375333c0d4f9ddab9e5221efb09be8920 100644
 --- a/tests/v1/test_npu_connector_utils.py
@@ -1317,83 +2107,15 @@ index c1ff1034e8a99be5cd2c0de15c9a0d8d01c52e92..9e2d3fe375333c0d4f9ddab9e5221efb
 +    ndr_plane = groups[0].layers[0][0]
 +    assert ndr_plane.tensor.data_ptr() == plane.data_ptr()
 +    assert ndr_plane.token_bytes == 656 * plane.element_size()
-diff --git a/tests/v1/test_single_scheduler_mixed_kv.py b/tests/v1/test_single_scheduler_mixed_kv.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..83a69b551dea4dbe34c6852ba78924f21af1a46a
---- /dev/null
-+++ b/tests/v1/test_single_scheduler_mixed_kv.py
-@@ -0,0 +1,73 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Mixed layout groups may share one scheduler slot mapping."""
-+from types import SimpleNamespace
-+from unittest.mock import Mock
-+
-+import pytest
-+import torch
-+
-+from lmcache_ascend.v1.npu_connector.npu_connectors import VLLMPagedMemNPUConnectorV2
-+from lmcache_ascend.v1.slot_mapping_utils import build_filtered_slot_mappings
-+
-+Connector = VLLMPagedMemNPUConnectorV2
-+
-+
-+@pytest.mark.parametrize("is_store", [True, False])
-+def test_mixed_layout_dispatch_with_one_scheduler_group(is_store):
-+    # No NPU launch: verify dispatch and exact metadata passed to the launcher.
-+    connector = SimpleNamespace(
-+        _is_mixed_format=True,
-+        store_stream=object(),
-+        load_stream=object(),
-+        _has_per_group_transfer_infra=lambda: True,
-+        _multi_group_kv_transfer=Mock(),
-+    )
-+    connector._use_grouped_slot_transfer = (
-+        lambda mappings: Connector._use_grouped_slot_transfer(connector, mappings)
-+    )
-+    slots = (torch.tensor([-1, 7, 8, -1, 12]),)
-+    filtered, prefixes = build_filtered_slot_mappings(slots)
-+    assert filtered[0].tolist() == [7, 8, 12]
-+    assert prefixes[0].tolist() == [0, 0, 1, 2, 2, 3]
-+    kwargs = {
-+        "slot_mappings_npu_by_group": slots,
-+        "filtered_slot_mappings_npu": filtered,
-+        "slot_valid_prefix_by_group": prefixes,
-+    }
-+    memory = object()
-+    assert Connector._try_multi_plane_dispatch(
-+        connector, memory, 0, 5, kwargs, is_store=is_store,
-+        kv_cache_pointers=None, slot_mapping=slots[0],
-+    )
-+    call = connector._multi_group_kv_transfer.call_args
-+    assert call.args == (memory, 0, 5, slots)
-+    assert call.kwargs["filtered_slot_mappings_npu"] is filtered
-+    assert call.kwargs["slot_valid_prefix_by_group"] is prefixes
-+    assert call.kwargs["is_store"] is is_store
-+    # Missing grouped metadata must still fail instead of guessing a layout.
-+    with pytest.raises(ValueError, match="single-group slot_mapping is invalid"):
-+        Connector._try_multi_plane_dispatch(
-+            connector, memory, 0, 5, {}, is_store=is_store,
-+            kv_cache_pointers=None, slot_mapping=slots[0],
-+        )
-+
-+
-+def test_flat_single_scheduler_keeps_flat_dispatch():
-+    from lmcache_ascend.v1.kv_format import KVCacheFormat
-+
-+    connector = SimpleNamespace(
-+        _is_mixed_format=False, kv_format=KVCacheFormat.SEPARATE_KV,
-+        store_stream=None, load_stream=None,
-+        _has_per_group_transfer_infra=lambda: True,
-+        _multi_group_kv_transfer=Mock(),
-+    )
-+    connector._use_grouped_slot_transfer = (
-+        lambda mappings: Connector._use_grouped_slot_transfer(connector, mappings)
-+    )
-+    slots = (torch.tensor([1, 2]),)
-+    assert not Connector._try_multi_plane_dispatch(
-+        connector, object(), 0, 2, {"slot_mappings_npu_by_group": slots},
-+        is_store=True, kv_cache_pointers=None, slot_mapping=slots[0],
-+    )
-+    connector._multi_group_kv_transfer.assert_not_called()
-+    assert connector._use_grouped_slot_transfer((slots[0], slots[0]))
-\ No newline at end of file
+diff --git a/tests/v1/test_state_integration.py b/tests/v1/test_state_integration.py
+index f68ae802754934a549a5bc0c162005e7257bfe74..7cb157f2b502ee4073ae5458fa475fb69e129bf4 100644
+--- a/tests/v1/test_state_integration.py
++++ b/tests/v1/test_state_integration.py
+@@ -214,6 +214,7 @@ def _load_worker(monkeypatch, ret_mask=None):
+     worker._manager = SimpleNamespace(lmcache_engine=engine)
+     worker._failed_state_loads = set()
+     worker._finished_state_loads = set()
++    worker.kv_role = "kv_both"
+     worker.state_layouts = (layout,)
+     worker.state_kv_caches = {"gdn": runtime}
+     worker._lmcache_chunk_size = 16
