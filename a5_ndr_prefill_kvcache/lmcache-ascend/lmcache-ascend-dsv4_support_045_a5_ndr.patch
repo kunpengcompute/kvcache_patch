@@ -3034,3 +3034,372 @@ index 0000000000000000000000000000000000000000..c9a69521a262592d2fdecd7e50e5b57a
 +    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", "unsupported")
 +    with pytest.raises(RuntimeError, match="must be acl or mmap"):
 +        c_ops.alloc_pinned_ptr(4096, 0)
+diff --git a/tests/host/test_boostkit_diff_paths.py b/tests/host/test_boostkit_diff_paths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..685485e3755f066a69c9e6102599aed31cef5ca7
+--- /dev/null
++++ b/tests/host/test_boostkit_diff_paths.py
+@@ -0,0 +1,325 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise the BoostKit connector paths without NPU hardware."""
++
++import logging
++import queue
++import sys
++import threading
++from contextlib import nullcontext
++from types import SimpleNamespace as NS
++from unittest import TestCase
++from unittest.mock import Mock
++
++import test_gdn_mm_bypass as adapter_fixtures
++import test_mooncake_ndr_host as ndr_fixtures
++from _gdn_source import selected_class
++
++ENGINE = "lmcache_ascend/v1/cache_engine.py"
++CONNECTOR = "lmcache_ascend/v1/npu_connector/npu_connectors.py"
++
++
++class CacheEngineInitTests(TestCase):
++    def test_staged_nof_window_config_and_incompatible_modes(self):
++        class Base:
++            def __init__(self, config, *_):
++                self.config = config
++                self.kv_events_enabled = False
++                self.save_only_first_rank = config.first_rank_only
++
++            def _init_gdn_async_store(self):
++                pass
++
++        engine_cls = selected_class(
++            ENGINE,
++            "AscendLMCacheEngine",
++            ("__init__",),
++            {"threading": threading, "queue": queue},
++            parent=Base,
++        )
++
++        def make(flags, *, pd=False, first_rank_only=False):
++            return engine_cls(
++                NS(
++                    get_extra_config_value=flags.get,
++                    enable_pd=pd,
++                    first_rank_only=first_rank_only,
++                    store_async=False,
++                    store_async_max_queue_size=0,
++                ),
++                None,
++                None,
++                None,
++                None,
++                None,
++            )
++
++        nof = {"mooncake_nof_only": True}
++        engine = make(nof)
++        self.assertIsNone(engine.mooncake_ndr_reader)
++        self.assertIsNone(engine._store_queue)
++        self.assertIsNone(engine._store_worker_thread)
++        self.assertEqual(engine._nof_read_batch_chunks, 16)
++        self.assertEqual(
++            make({**nof, "mooncake_nof_read_batch_chunks": 4})._nof_read_batch_chunks, 4
++        )
++        for flags, options in [
++            ({}, {}),
++            ({**nof, "mooncake_ndr_read": True}, {}),
++            (nof, {"pd": True}),
++            (nof, {"first_rank_only": True}),
++        ]:
++            with self.subTest(flags=flags, options=options):
++                self.assertEqual(make(flags, **options)._nof_read_batch_chunks, 0)
++        for value in (-1, True, "8"):
++            with (
++                self.subTest(value=value),
++                self.assertRaisesRegex(ValueError, "nonnegative integer"),
++            ):
++                make({**nof, "mooncake_nof_read_batch_chunks": value})
++
++
++class NDRGroupDescriptionTests(TestCase):
++    def connector_for(
++        self,
++        caches,
++        *,
++        params=None,
++        group=None,
++        hints=None,
++        shared=False,
++        is_310p=False,
++    ):
++        class Format:
++            UNDEFINED = object()
++
++        cls = selected_class(
++            CONNECTOR,
++            "VLLMPagedMemNPUConnectorV2",
++            (
++                "describe_ndr_groups",
++                "requires_grouped_slot_mappings",
++                "_ensure_mp_launch_meta_for_batch",
++            ),
++            {
++                "NDRGroup": lambda layers, packed: NS(layers=layers, packed=packed),
++                "NDRPlane": lambda tensor, group: NS(
++                    tensor=tensor, scheduler_group=group
++                ),
++                "_is_shared_storage_blob": lambda _: shared,
++                "is_310p": lambda: is_310p,
++                "KVCacheFormat": Format,
++                "build_mp_launch_meta": Mock(side_effect=AssertionError("not grouped")),
++            },
++        )
++        if group is None:
++            group = NS(
++                compress_ratio=1,
++                physical_chunk_size=32,
++                dtype="uint8",
++                layer_indices=tuple(range(len(caches))),
++            )
++        obj = cls()
++        obj.kvcaches = None
++        obj.metadata = NS(
++            chunk_size=32, kv_layer_groups_manager=NS(kv_layer_groups=[group])
++        )
++        obj.layout_hints = hints
++        obj.per_group_params = [params] if params is not None else None
++        obj.initialize_kvcaches_ptr = lambda *, kvcaches: setattr(
++            obj, "kvcaches", kvcaches
++        )
++        obj._initialize_pointers = Mock()
++        obj._scheduler_slot_group_for_npu_group = lambda *_: 0
++        obj.kv_format = object()
++        obj._is_mixed_format = True
++        return obj
++
++    def test_keeps_singleton_and_merged_plane_shapes(self):
++        plane = ndr_fixtures.PlaneTensor()
++        companion = ndr_fixtures.PlaneTensor(base=2000)
++
++        class Merged:
++            ndim = 5
++            shape = (2, 4, 16, 1, 8)
++
++            def __getitem__(self, index):
++                return (plane, companion)[index]
++
++        for entry, tensors in [(plane, (plane,)), (Merged(), (plane, companion))]:
++            with self.subTest(tensors=tensors):
++                worker = self.connector_for([entry])
++                (group,) = worker.describe_ndr_groups([entry])
++                self.assertEqual(tuple(p.tensor for p in group.layers[0]), tensors)
++                self.assertFalse(group.packed)
++
++    def test_rejects_layouts_the_writer_cannot_reproduce(self):
++        plane = ndr_fixtures.PlaneTensor()
++        other = ndr_fixtures.PlaneTensor(shape=(4, 16, 4), strides=(64, 4, 1))
++        other.dtype = "different"
++        for caches, options, message in [
++            ([plane], {"is_310p": True}, "310P"),
++            (
++                [plane],
++                {"hints": {"compress_ratios_by_group": [2]}},
++                "compressed KV groups",
++            ),
++            (
++                [plane],
++                {"hints": {"sliding_window_size_by_group": [16]}},
++                "sliding-window",
++            ),
++            ([plane], {"group": NS(compress_ratio=2)}, "full uncompressed"),
++            ([(plane,)], {"shared": True}, "shared reinterpretation"),
++            ([NS(ndim=4)], {}, "Unsupported"),
++            ([plane, other], {}, "different per-plane"),
++            ([other], {}, "Mixed NDR dtypes"),
++            (
++                [(plane,)],
++                {"params": {"scheduler_groups_per_plane": [0], "num_planes": 2}},
++                "writer's pointers",
++            ),
++            (
++                [(plane,)],
++                {
++                    "params": {
++                        "scheduler_groups_per_plane": [0],
++                        "num_planes": 1,
++                        "per_plane_hidden_dim_bytes": [16],
++                    }
++                },
++                "plane bytes",
++            ),
++        ]:
++            with (
++                self.subTest(message=message),
++                self.assertRaisesRegex(ValueError, message),
++            ):
++                self.connector_for(caches, **options).describe_ndr_groups(caches)
++        worker = self.connector_for([plane])
++        worker.metadata.kv_layer_groups_manager = None
++        with self.assertRaisesRegex(ValueError, "initialized KV layer groups"):
++            worker.describe_ndr_groups([plane])
++
++    def test_initialized_layout_and_plain_slots_skip_group_launch_plan(self):
++        worker = self.connector_for([])
++        self.assertTrue(worker.requires_grouped_slot_mappings([]))
++        worker._has_per_group_transfer_infra = lambda: True
++        worker._use_grouped_slot_transfer = Mock(return_value=False)
++        kwargs = {
++            "filtered_slot_mappings_npu": ("filtered",),
++            "slot_valid_prefix_by_group": (4,),
++            "slot_mappings_by_group": ("plain",),
++            "kvcaches": ["kv"],
++        }
++        worker._ensure_mp_launch_meta_for_batch([0], [4], kwargs, stream=None)
++        worker._use_grouped_slot_transfer.assert_called_once_with(("plain",))
++        self.assertNotIn("mp_launch_meta", kwargs)
++
++
++class AdapterBoostKitTests(TestCase):
++    def adapter(self, *, ndr):
++        class Slots(list):
++            def pin_memory(self):
++                return self
++
++            def to(self, **kwargs):
++                return Slots(self)
++
++        class Mask(list):
++            def __setitem__(self, key, value):
++                if isinstance(key, slice):
++                    value = [value] * len(self[key])
++                super().__setitem__(key, value)
++
++        self.slots = Slots([3, 4, 5, 6])
++        self.log = Mock(spec=logging.Logger)
++        cls = selected_class(
++            adapter_fixtures.ADAPTER,
++            "LMCacheAscendConnectorV1Impl",
++            ("register_kv_caches", "wait_for_save"),
++            {
++                "logger": self.log,
++                "has_multiple_scheduler_groups": lambda _: False,
++                "sys": sys,
++                "LMCacheConnectorMetadata": adapter_fixtures.Metadata,
++                "torch": NS(
++                    Tensor=Slots,
++                    long=int,
++                    bool=bool,
++                    ones=lambda n, **_: Mask([True] * n),
++                    npu=NS(Event=Mock(), stream=lambda _: nullcontext()),
++                ),
++                "get_pp_group": lambda: NS(is_last_rank=False),
++            },
++        )
++        worker = cls()
++        worker.config = NS(get_extra_config_value={"mooncake_ndr_read": ndr}.get)
++        worker.kv_role = "kv_both"
++        worker.kv_caches = {"kv": object()}
++        worker._kv_cache_config = None
++        worker.state_layouts = ()
++        worker._block_size = worker._lmcache_chunk_size = 2
++        worker.use_layerwise = worker._state_mtp = False
++        worker._local_persist_skip = Mock(return_value=0)
++        worker._save_state_executions = Mock()
++        worker._replay_finished_stores_after_save = Mock()
++        worker._pd_producer_skip_leading_tokens = lambda skip, _: skip
++        worker._manager = NS(post_init=Mock())
++        worker.lmcache_engine = NS(
++            gpu_connector=NS(store_stream=None),
++            _is_passive=lambda: False,
++            store=Mock(),
++            lookup_unpin=Mock(),
++            configure_mooncake_ndr=Mock(),
++        )
++        return worker
++
++    def test_registers_ndr_only_after_storage_post_init(self):
++        worker = self.adapter(ndr=True)
++        worker.kv_caches = {}
++        order = Mock()
++        order.attach_mock(worker._manager.post_init, "post_init")
++        order.attach_mock(worker.lmcache_engine.configure_mooncake_ndr, "configure")
++        kv = object()
++        worker.register_kv_caches({"kv": kv})
++        self.assertEqual(
++            [call[0] for call in order.mock_calls], ["post_init", "configure"]
++        )
++        worker.lmcache_engine.configure_mooncake_ndr.assert_called_once_with([kv])
++
++    def test_save_preserves_scheduler_slots_and_skips_ndr_backfill(self):
++        for ndr in (False, True):
++            with self.subTest(ndr=ndr):
++                worker = self.adapter(ndr=ndr)
++                req = NS(
++                    req_id="req",
++                    token_ids=[1, 2, 3, 4],
++                    save_spec=NS(can_save=True, skip_leading_tokens=2),
++                    primary_kv_group_idx=0,
++                    num_kv_groups=1,
++                    get_slot_mapping=lambda _: self.slots,
++                    filtered_slot_by_group=None,
++                    slot_valid_prefix_by_group=None,
++                    is_last_prefill=True,
++                    disagg_spec=None,
++                    request_configs=None,
++                )
++                worker._parent = NS(
++                    _get_connector_metadata=lambda req=req: adapter_fixtures.Metadata(
++                        requests=[req]
++                    )
++                )
++                worker.wait_for_save()
++                self.log.exception.assert_not_called()
++                worker.lmcache_engine.store.assert_called_once()
++                args = worker.lmcache_engine.store.call_args.kwargs
++                self.assertEqual(args["slot_mappings_by_group"], (self.slots,))
++                self.assertEqual(args["slot_mappings_npu_by_group"], (self.slots,))
++                self.assertEqual(args["offset"], 2 if ndr else 0)
++                self.assertEqual(args["mask"], [(not ndr), (not ndr), True, True])
++                if ndr:
++                    worker._local_persist_skip.assert_not_called()
++                else:
++                    worker._local_persist_skip.assert_called_once_with(
++                        req, req.token_ids
++                    )
+diff --git a/tests/v1/test_boostkit_host_coverage.py b/tests/v1/test_boostkit_host_coverage.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb5b0c50ed4f6d611c485eaa389e935e5e3c67b3
+--- /dev/null
++++ b/tests/v1/test_boostkit_host_coverage.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Include BoostKit host regressions in the regular NPU pytest coverage run."""
++
++import unittest
++from pathlib import Path
++
++import pytest
++
++
++@pytest.mark.parametrize(
++    "test_name",
++    [
++        "test_boostkit_diff_paths",
++        "test_kv_layout_host",
++        "test_mooncake_engine_host",
++        "test_mooncake_ndr_host",
++        "test_soc_detection_host",
++        (
++            "test_gdn_mm_bypass.MultimodalBypassTest."
++            "test_consumer_with_async_store_config_does_not_report_send_ack"
++        ),
++    ],
++)
++def test_boostkit_host_suite(monkeypatch, test_name):
++    host = Path(__file__).resolve().parents[1] / "host"
++    monkeypatch.syspath_prepend(str(host))
++    suite = unittest.TestLoader().loadTestsFromName(test_name)
++    result = unittest.TestResult()
++    suite.run(result)
++    assert result.testsRun, f"No host tests collected for {test_name}"
++    errors = result.errors + result.failures
++    assert not errors, "\n\n".join(f"{case}\n{detail}" for case, detail in errors)
