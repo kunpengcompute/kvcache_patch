@@ -1,7 +1,7 @@
-From 4a344b522dd3e0ba7ba89fc0fc6ac5b90138ef25 Mon Sep 17 00:00:00 2001
+From 87bfe76fe4581cd212a6487145dd076c06f3787a Mon Sep 17 00:00:00 2001
 From: lsjhw <2593655393@qq.com>
 Date: Sat, 28 Nov 2026 14:27:48 +0800
-Subject: [PATCH 1/1] feat: enable independent RDMA Store for Ascend KV cache
+Subject: [PATCH] feat: enable independent RDMA Store for Ascend KV cache
 
 Isolate Store traffic from the P/D engine, validate RDMA and replica configuration, align parameter-direct registrations, and report registration and load failures.
 
@@ -17,14 +17,14 @@ Signed-off-by: lsjhw <2593655393@qq.com>
  .../ut/distributed/ascend_store/_mock_deps.py |  15 +
  .../distributed/ascend_store/test_backend.py  |   1 +
  .../ascend_store/test_kv_transfer.py          |  57 ++++
- .../ascend_store/test_mooncake_rdma.py        | 283 ++++++++++++++++++
+ .../ascend_store/test_mooncake_rdma.py        | 300 ++++++++++++++++++
  .../ascend_store/test_pool_worker.py          |  55 ++++
  .../attention/context_parallel/sfa_cp.py      |   4 +-
  vllm_ascend/attention/indexer.py              |   4 +
- .../ascend_store/backend/mooncake_backend.py  | 195 +++++++++++-
+ .../ascend_store/backend/mooncake_backend.py  | 194 ++++++++++-
  .../kv_pool/ascend_store/kv_transfer.py       |   7 +
  .../kv_pool/ascend_store/pool_worker.py       |  36 ++-
- 13 files changed, 799 insertions(+), 14 deletions(-)
+ 13 files changed, 815 insertions(+), 14 deletions(-)
  create mode 100644 tests/ut/distributed/ascend_store/test_mooncake_rdma.py
 
 diff --git a/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md b/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md
@@ -340,10 +340,10 @@ index f4f9e570dec366c42da4f32e3a9953686c484fff..6f3bf6cc5fac2dd313084e71ac9ae824
      def _make_builder(self):
 diff --git a/tests/ut/distributed/ascend_store/test_mooncake_rdma.py b/tests/ut/distributed/ascend_store/test_mooncake_rdma.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca8c97d99532d862a4de8f19dfae5ab08204b0c2
+index 0000000000000000000000000000000000000000..09f28848ee810b962cca10d44366c1daf44057c1
 --- /dev/null
 +++ b/tests/ut/distributed/ascend_store/test_mooncake_rdma.py
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,300 @@
 +"""Ascend Store configuration and isolation; no NPU/RDMA hardware required."""
 +
 +import json
@@ -410,6 +410,7 @@ index 0000000000000000000000000000000000000000..ca8c97d99532d862a4de8f19dfae5ab0
 +                self.assertEqual(details["acl_range_rc"], rc)
 +                self.assertEqual(details.get("within_acl_range"), expected_in_range)
 +                self.assertEqual(details["acl_current_device"], 2)
++                self.assertNotIn("acl_base", details)
 +
 +    def test_acl_unavailable_preserves_diagnostic_failure(self):
 +        with (
@@ -598,13 +599,29 @@ index 0000000000000000000000000000000000000000..ca8c97d99532d862a4de8f19dfae5ab0
 +            store.register_buffer.assert_called_once_with(1234, 8192)
 +            pd.register_buffer.assert_not_called()
 +        store.register_buffer.return_value = -600
++        ptr = 0x123456789ABC
 +        with patch.object(module, "_ascend_registration_diagnostics", return_value={"acl_range_rc": 123}):
 +            with self.assertRaisesRegex(RuntimeError, "register_buffer failed") as error:
-+                backend.register_buffer([1234], [8192])
-+        self.assertIn("acl_range_rc': 123", str(error.exception))
-+        self.assertIn("store_module=", str(error.exception))
++                backend.register_buffer([ptr], [8192])
++        message = str(error.exception)
++        self.assertIn("acl_range_rc': 123", message)
++        self.assertIn("store_module=", message)
++        self.assertNotIn(str(ptr), message)
++        self.assertNotIn(hex(ptr), message)
 +        with self.assertRaises(ValueError):
 +            backend.register_buffer([1234], [])
++
++    def test_non_rdma_registration_failure_logs_pointer(self):
++        backend, store = self.make_backend()
++        backend.config.protocol = "ascend"
++        store.register_buffer.return_value = -600
++        ptr = 0x123456789ABC
++        with self.assertLogs(module.logger, level="ERROR") as logs:
++            backend.register_buffer([ptr], [8192])
++        self.assertEqual(
++            [record.getMessage() for record in logs.records],
++            [f"Failed to register buffer via store: ptr={ptr}, length=8192, ret=-600"],
++        )
 +
 +    def test_replica_config_explicitness_is_forwarded(self):
 +        root = config()
@@ -738,7 +755,7 @@ index bd227cf388f4e987fe145831dde21179cdaac7eb..2c7ef40f2bf8eb521a580c57d31c273c
          # store_kv_block kernels; view as uint8 (same 1-byte layout) for the
          # cache write.
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
-index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d894e47039e 100644
+index e5966547660d5edddabbfc590adfaf56158256bd..5dd88c7990eb77728039f6fa4c8bdf75d2cf31ae 100644
 --- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
 +++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py
 @@ -1,7 +1,9 @@
@@ -751,7 +768,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
  import threading
  from dataclasses import dataclass
  from typing import Any
-@@ -43,6 +45,36 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
+@@ -43,6 +45,35 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
  _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
  
  
@@ -770,7 +787,6 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
 +        if rc == 0:
 +            start = base.value or 0
 +            details.update(
-+                acl_base=hex(start),
 +                acl_capacity=capacity.value,
 +                within_acl_range=start <= ptr and length <= capacity.value and ptr - start <= capacity.value - length,
 +            )
@@ -788,7 +804,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
  def _emit_whole_key_debug_event(direction: str, key_count: int) -> None:
      try:
          if not envs.VLLM_ASCEND_KVPOOL_RANGE_DEBUG:
-@@ -191,19 +223,35 @@ class MooncakeBackend(Backend):
+@@ -191,19 +222,35 @@ class MooncakeBackend(Backend):
      ):
          self.parallel_config = parallel_config
          self.config = MooncakeStoreConfig.load_from_env()
@@ -829,7 +845,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          self._lazy_init = lazy_init and self._use_fabric_mem
          self._contribute_memory = contribute_memory
          self._store_initialized = False
-@@ -237,7 +285,21 @@ class MooncakeBackend(Backend):
+@@ -237,7 +284,21 @@ class MooncakeBackend(Backend):
  
          self.set_device()
          store = MooncakeDistributedStore()
@@ -852,7 +868,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          # Scheduler-only clients must not register SSD storage with Mooncake,
          # which would inflate the active client count and reported SSD usage.
          ssd_kwargs = _ssd_setup_kwargs(self.config) if self._contribute_memory else {}
-@@ -260,7 +322,19 @@ class MooncakeBackend(Backend):
+@@ -260,7 +321,19 @@ class MooncakeBackend(Backend):
          # and only can be used for 800 I/T A3 series.
          # Required supporting hardware versions are as follows:
          # ASCEND_GLOBAL_RESOURCE_CONFIG takes the same store-independent-TE setup path as fabric-mem.
@@ -873,7 +889,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
              transfer_engine = global_te.get_transfer_engine(local_hostname, device_name=None)
              self.local_seg = local_hostname + ":" + str(transfer_engine.get_rpc_port())
              ret = store.setup(
-@@ -295,6 +369,8 @@ class MooncakeBackend(Backend):
+@@ -295,6 +368,8 @@ class MooncakeBackend(Backend):
                  self.config.metadata_server,
              )
              raise RuntimeError(msg)
@@ -882,7 +898,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          if ssd_kwargs:
              logger.info(
                  "Mooncake SSD offload enabled (Mode A): path=%s",
-@@ -311,12 +387,28 @@ class MooncakeBackend(Backend):
+@@ -311,12 +386,28 @@ class MooncakeBackend(Backend):
      def set_device(self):
          torch.npu.set_device(self.device_id)
  
@@ -901,8 +917,8 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
 +                    if self.config.protocol == "rdma":
 +                        store_module = sys.modules.get(type(self.store).__module__)
 +                        raise RuntimeError(
-+                            f"Store register_buffer failed: ptr={ptr}, length={length}, ret={ret}, "
-+                            f"addr={ptr:#x}, length_mod_4096={length % 4096}, "
++                            f"Store register_buffer failed: length={length}, ret={ret}, "
++                            f"length_mod_4096={length % 4096}, "
 +                            f"logical_npu={self.device_id}, mode={self.config.ascend_transfer_mode}, "
 +                            f"python={sys.executable}, "
 +                            f"store_module={getattr(store_module, '__file__', '<unknown>')}, "
@@ -911,7 +927,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
                      logger.error(
                          "Failed to register buffer via store: ptr=%s, length=%s, ret=%s",
                          ptr,
-@@ -328,6 +420,10 @@ class MooncakeBackend(Backend):
+@@ -328,6 +419,10 @@ class MooncakeBackend(Backend):
              global_te.get_transfer_engine(local_hostname, device_name=None)
              global_te.register_buffer(ptrs, lengths)
  
@@ -922,7 +938,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
      def exists(self, keys: list[str]) -> list[int]:
          if self._lazy_init and not self._store_initialized:
              logger.debug(
-@@ -350,10 +446,18 @@ class MooncakeBackend(Backend):
+@@ -350,10 +445,18 @@ class MooncakeBackend(Backend):
          if self.config.preferred_segment:
              config.preferred_segment = self.local_seg
          config.prefer_alloc_in_same_node = self.config.prefer_alloc_in_same_node
@@ -941,7 +957,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          self.ensure_initialized()
          missing_methods = [
              method_name
-@@ -440,7 +544,11 @@ class MooncakeBackend(Backend):
+@@ -440,7 +543,11 @@ class MooncakeBackend(Backend):
          try:
              config = self._build_replicate_config()
              _emit_whole_key_debug_event("put", len(keys))
@@ -954,7 +970,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
              failed_codes = [int(value) for value in res if value < 0]
              failed_count = len(failed_codes)
              if failed_count:
-@@ -485,7 +593,7 @@ class MooncakeBackend(Backend):
+@@ -485,7 +592,7 @@ class MooncakeBackend(Backend):
          try:
              _emit_whole_key_debug_event("get", len(keys))
              res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
@@ -963,7 +979,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
              failed_codes = [int(value) for value in res_list if value < 0]
              failed_count = len(failed_codes)
              error_codes = sorted(set(failed_codes))
-@@ -526,8 +634,30 @@ class MooncakeStoreConfig:
+@@ -526,8 +633,30 @@ class MooncakeStoreConfig:
      enable_ssd_offload: bool = False
      ssd_offload_path: str = ""
      tenant_id: str = DEFAULT_TENANT_ID
@@ -994,7 +1010,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          if not self.enable_ssd_offload:
              return
          if not self.ssd_offload_path:
-@@ -537,6 +667,10 @@ class MooncakeStoreConfig:
+@@ -537,6 +666,10 @@ class MooncakeStoreConfig:
          if not os.path.isabs(self.ssd_offload_path):
              raise ValueError(f"ssd_offload_path must be an absolute path, got: {self.ssd_offload_path!r}")
  
@@ -1005,7 +1021,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
      @staticmethod
      def from_file(file_path: str) -> "MooncakeStoreConfig":
          with open(file_path) as file:
-@@ -561,6 +695,10 @@ class MooncakeStoreConfig:
+@@ -561,6 +694,10 @@ class MooncakeStoreConfig:
              enable_ssd_offload=bool(config.get("enable_ssd_offload", False)),
              ssd_offload_path=config.get("ssd_offload_path", ""),
              tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
@@ -1016,7 +1032,7 @@ index e5966547660d5edddabbfc590adfaf56158256bd..7fd246d40c8000f2e183f0f17e107d89
          )
  
      @staticmethod
-@@ -571,6 +709,45 @@ class MooncakeStoreConfig:
+@@ -571,6 +708,45 @@ class MooncakeStoreConfig:
          return MooncakeStoreConfig.from_file(config_path)
  
  
