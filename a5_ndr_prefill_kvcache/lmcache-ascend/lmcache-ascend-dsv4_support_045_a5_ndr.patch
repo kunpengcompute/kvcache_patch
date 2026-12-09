@@ -31,7 +31,7 @@ index 4fcbcc300474d73f54a7d6a57784773a2ea75750..bb64fd725b185e151aeaad994e246f41
  }
  
 diff --git a/csrc/common/mem_alloc.cpp b/csrc/common/mem_alloc.cpp
-index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e92085025c 100644
+index 287ed163ecc95e6053640809b0912112c211327b..2a598d4d5a96ca0fdd5114f380566273ddf7845a 100644
 --- a/csrc/common/mem_alloc.cpp
 +++ b/csrc/common/mem_alloc.cpp
 @@ -5,10 +5,98 @@
@@ -41,7 +41,8 @@ index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e9
 +#include <iostream>
 +#include <mutex>
 +#include <stdexcept>
-+#include <unordered_map>
++#include <map>
++#include <utility>
  #include <string>
  #include <sys/mman.h>
  
@@ -51,7 +52,7 @@ index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e9
 +  bool registered;
 +};
 +std::mutex mmap_allocations_mutex;
-+std::unordered_map<void *, MmapAllocation> mmap_allocations;
++std::map<void *, MmapAllocation> mmap_allocations;
 +
 +bool use_mmap_allocator() {
 +  const char *mode = std::getenv("LMCACHE_ASCEND_CPU_ALLOCATOR");
@@ -70,6 +71,10 @@ index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e9
 +  if (soc != nullptr && std::string(soc).find("310") != std::string::npos)
 +    throw std::runtime_error("mmap host allocator requires HostRegister support; "
 +                             "use the default acl allocator on Ascend 310");
++  // Reserve bookkeeping before acquiring the mapping.
++  decltype(mmap_allocations) staging;
++  auto it = staging.emplace(nullptr, MmapAllocation{size, false}).first;
++  auto record = staging.extract(it);
 +  void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
 +                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 +  if (ptr == MAP_FAILED)
@@ -79,12 +84,8 @@ index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e9
 +  // Record ownership before registration so no container allocation is needed
 +  // after the driver has registered the pages.
 +  std::lock_guard<std::mutex> lock(mmap_allocations_mutex);
-+  try {
-+    mmap_allocations.emplace(ptr, MmapAllocation{size, false});
-+  } catch (...) {
-+    munmap(ptr, size);
-+    throw;
-+  }
++  record.key() = ptr;
++  mmap_allocations.insert(std::move(record));
 +  // Populate ordinary host pages before registering them, as in the NUMA path.
 +  std::memset(ptr, 0, size);
 +  // Keep the host address for CPU/RDMA use. register_ptr records the distinct
@@ -99,8 +100,7 @@ index 287ed163ecc95e6053640809b0912112c211327b..8eae57f4882f88dbef58da8a3070e3e9
 +    throw std::runtime_error("mmap host allocation: register_ptr failed");
 +  }
 +  mmap_allocations.at(ptr).registered = true;
-+  std::clog << "LMCache Ascend CPU allocator=mmap host_ptr=" << ptr
-+            << " device_ptr=" << device_ptr << " bytes=" << size << std::endl;
++  std::clog << "LMCache Ascend CPU allocator=mmap bytes=" << size << std::endl;
 +  return reinterpret_cast<uintptr_t>(ptr);
 +}
 +
@@ -546,7 +546,7 @@ index db6f8f1654cd83c2330c31e04284c6ba557360b7..6068894dba5693e40dcc5f35e8bfc11b
  
  def _primary_scheduler_group_for_layer(
 diff --git a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
-index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc29a17d9f7 100644
+index 374012a1be764ec47170812d80c1a0bfa04529b4..e505174fdbb5af8fe8378f18c506cc416dd47686 100644
 --- a/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
 +++ b/lmcache_ascend/integration/vllm/vllm_v1_adapter.py
 @@ -35,6 +35,9 @@ from lmcache_ascend.integration.vllm.state_groups import (
@@ -607,13 +607,14 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
          assert isinstance(metadata, LMCacheConnectorMetadata)
  
          if getattr(self, "state_layouts", ()):
-@@ -311,16 +328,14 @@ class LMCacheAscendConnectorV1Impl(
+@@ -311,16 +328,16 @@ class LMCacheAscendConnectorV1Impl(
                  self._unpin_save_requests(metadata)
              return
  
 -        assert len(self.kv_caches) > 0
 -        kvcaches = list(self.kv_caches.values())
-+        assert kvcaches
++        if not kvcaches:
++            raise RuntimeError("KV caches are empty")
  
          attn_metadata = forward_context.attn_metadata
          if attn_metadata is None:
@@ -622,11 +623,12 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
  
 -        assert self.lmcache_engine is not None
 -        gpu_connector = self.lmcache_engine.gpu_connector
-+        assert engine is not None and gpu_connector is not None
++        if engine is None or gpu_connector is None:
++            raise RuntimeError("KV cache setup requires an engine and GPU connector")
          self.layerwise_retrievers = []
  
          for idx, request in enumerate(metadata.requests):
-@@ -383,9 +398,11 @@ class LMCacheAscendConnectorV1Impl(
+@@ -383,9 +400,11 @@ class LMCacheAscendConnectorV1Impl(
                  "request_configs": request.request_configs,
                  "req_id": request.req_id,
              }
@@ -641,7 +643,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
              if filtered_slot_mappings_npu is not None:
                  retrieve_kwargs["filtered_slot_mappings_npu"] = (
                      filtered_slot_mappings_npu
-@@ -768,7 +785,10 @@ class LMCacheAscendConnectorV1Impl(
+@@ -768,7 +787,10 @@ class LMCacheAscendConnectorV1Impl(
                  # Re-derive how many leading tokens are *already local* and, if
                  # a remote-loaded prefix is missing locally, persist it into the
                  # local backend so later hits stay local.
@@ -653,7 +655,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
                  # lmcache-ascend end ----------------------------------------
  
                  if (
-@@ -887,11 +907,9 @@ class LMCacheAscendConnectorV1Impl(
+@@ -887,11 +909,9 @@ class LMCacheAscendConnectorV1Impl(
                      "ordering_event": ordering_event,
                      "slot_mapping_npu": slot_mapping_npu,
                  }
@@ -668,7 +670,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
                  if filtered_slot_mappings_npu is not None:
                      store_kwargs["filtered_slot_mappings_npu"] = (
                          filtered_slot_mappings_npu
-@@ -1080,6 +1098,10 @@ class LMCacheAscendConnectorV1Impl(
+@@ -1080,6 +1100,10 @@ class LMCacheAscendConnectorV1Impl(
                  # Some runner paths report finished before wait_for_save; keep
                  # failed IDs until that final save opportunity has been skipped.
                  self._finished_state_loads.update(finished_req_ids)
@@ -680,7 +682,7 @@ index 374012a1be764ec47170812d80c1a0bfa04529b4..335551d10236da7520fac315e4d19bc2
          if not self._wait_for_save_done:
              # NOTE (gingfung): The is a workaround logic for the case
 diff --git a/lmcache_ascend/v1/cache_engine.py b/lmcache_ascend/v1/cache_engine.py
-index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca999170967ebb17e6 100644
+index e2ed0888aef33ff931a285c3197605edcc7e1ca6..9257796266bb24730e9a1d2cbb9cbb573e9f3af5 100644
 --- a/lmcache_ascend/v1/cache_engine.py
 +++ b/lmcache_ascend/v1/cache_engine.py
 @@ -23,6 +23,12 @@ from lmcache.v1.config import LMCacheEngineConfig
@@ -704,7 +706,7 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca99917096
  from lmcache_ascend.v1.state_cache import StateCache
  from lmcache_ascend.v1.storage_backend.pd.handoff import (
      split_pd_handoff_request_config,
-@@ -100,11 +107,27 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -100,11 +107,29 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
              broadcast_fn,
              broadcast_object_fn,
          )
@@ -725,6 +727,8 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca99917096
 +                )
 +            self._nof_read_batch_chunks = batch_chunks
          self.is_store_async = self.config.store_async
++        self._store_closing = False
++        self._store_stop_sent = False
          self._store_queue_maxsize = max(0, int(self.config.store_async_max_queue_size))
 +        self._store_queue: Optional[queue.Queue] = None
 +        self._store_worker_thread: Optional[threading.Thread] = None
@@ -734,7 +738,7 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca99917096
              self._store_lock = threading.Lock()
              self._store_cv = threading.Condition(self._store_lock)
  
-@@ -134,6 +157,100 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -134,6 +159,101 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
          self._init_gdn_async_store()
          self._gdn_transfer_lock = threading.RLock()
  
@@ -775,7 +779,8 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca99917096
 +        **kwargs: Any,
 +    ) -> List[int]:
 +        """Scatter one SSD read window before borrowing DDR for the next."""
-+        assert self.storage_manager is not None and self.gpu_connector is not None
++        if self.storage_manager is None or self.gpu_connector is None:
++            raise RuntimeError("Staged NoF read requires initialized connectors")
 +        sizes: List[int] = []
 +        window = self._nof_read_batch_chunks
 +        while len(sizes) < len(blocks):
@@ -835,20 +840,48 @@ index e2ed0888aef33ff931a285c3197605edcc7e1ca6..3c1b6fcc17b3d8c39790c4ca99917096
      def _is_pd_receiver(self) -> bool:
          config = getattr(self, "config", None)
          return bool(
-@@ -1471,7 +1588,11 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
-                             break
-                         time.sleep(0.01)
-                 if self._store_worker_thread is not None:
--                    self._store_worker_thread.join(timeout=10)
-+                    # NoF must finish gathering KV before the allocators close.
-+                    nof = self.config.get_extra_config_value(
-+                        "mooncake_ndr_read", False
-+                    ) or self.config.get_extra_config_value("mooncake_nof_only", False)
-+                    self._store_worker_thread.join(timeout=None if nof else 10)
-                     if self._store_worker_thread.is_alive():
-                         logger.warning(
-                             "Ascend store worker did not stop within 10s; "
-@@ -1486,4 +1607,19 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+@@ -1406,8 +1526,10 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+                 req_id, tokens, hashes, offsets, mask, num_to_store_tokens, kwargs
+             )
+         else:
+-            self._ensure_store_worker()
+             with self._store_lock:
++                if self._store_closing:
++                    raise RuntimeError("Ascend store worker is closing")
++                self._ensure_store_worker()
+                 self._pending_store_reqs[req_id] = (
+                     self._pending_store_reqs.get(req_id, 0) + 1
+                 )
+@@ -1451,7 +1573,27 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
+             self._gdn_close_store()
+         # Push poison pill first so any in-flight work drains before
+         # ``storage_manager.close()`` runs inside ``super().close()``.
+-        if self._store_queue is not None:
++        nof = self.config.get_extra_config_value(
++            "mooncake_ndr_read", False
++        ) or self.config.get_extra_config_value("mooncake_nof_only", False)
++        if nof and self.is_store_async:
++            deadline = time.monotonic() + 10
++            with self._store_cv:
++                self._store_closing = True
++                # Count includes producers still waiting to enqueue.
++                if not self._store_cv.wait_for(
++                    lambda: not self._pending_store_reqs, timeout=10
++                ):
++                    raise TimeoutError("NoF stores still pending; retry engine close")
++                if self._store_worker_thread is not None and not self._store_stop_sent:
++                    self._store_queue.put_nowait(None)
++                    self._store_stop_sent = True
++            if self._store_worker_thread is not None:
++                remaining = max(0, deadline - time.monotonic())
++                self._store_worker_thread.join(timeout=remaining)
++                if self._store_worker_thread.is_alive():
++                    raise TimeoutError("NoF worker still running; retry engine close")
++        elif self._store_queue is not None:
+             try:
+                 # Bounded queues can be full here; avoid blocking forever
+                 # while still preferring graceful drain.
+@@ -1486,4 +1628,19 @@ class AscendLMCacheEngine(GDNAsyncStoreMixin, LMCacheEngine):
          with self._engine_state_lock:
              for lookup_id in list(getattr(self, "_state_lookup_selections", {})):
                  release_engine_selection(self, lookup_id)
@@ -1238,7 +1271,7 @@ index 0000000000000000000000000000000000000000..2dabb1352905389db331f3b5daaaa825
 +                    logger.warning("Mooncake NDR chunk read failed or short: %s", count)
 +        return results
 diff --git a/lmcache_ascend/v1/npu_connector/npu_connectors.py b/lmcache_ascend/v1/npu_connector/npu_connectors.py
-index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b62d0bf23c 100644
+index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..eebc2bd6fd97443b25dc0b69def5571fd071be63 100644
 --- a/lmcache_ascend/v1/npu_connector/npu_connectors.py
 +++ b/lmcache_ascend/v1/npu_connector/npu_connectors.py
 @@ -32,6 +32,7 @@ from lmcache_ascend.v1.kv_layer_groups import (
@@ -1260,7 +1293,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
          k_cache, v_cache = entry
          return [k_cache.data_ptr(), v_cache.data_ptr()]
      if isinstance(entry, torch.Tensor):
-@@ -874,6 +879,86 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -874,6 +879,88 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
      # Called from register_kv_caches (adapter) so the group manager exists
      # before post_init / first store; without it, metadata.get_shapes() has
      # no group info and allocates a single MemoryObj instead of per-group slots.
@@ -1275,9 +1308,11 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
 +        if is_310p():
 +            raise ValueError("Mooncake NDR does not support 310P packed layouts")
 +        self.initialize_kvcaches_ptr(kvcaches=kv_caches)
-+        assert self.kvcaches is not None
++        if self.kvcaches is None:
++            raise RuntimeError("NPU connector requires initialized kvcaches")
 +        self._initialize_pointers(self.kvcaches)
-+        assert self.metadata is not None
++        if self.metadata is None:
++            raise RuntimeError("NPU connector requires initialized metadata")
 +        manager = self.metadata.kv_layer_groups_manager
 +        if manager is None:
 +            raise ValueError("Mooncake NDR requires initialized KV layer groups")
@@ -1347,7 +1382,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
      def ensure_kv_layer_groups(self, kv_caches: List[torch.Tensor]) -> None:
          """Build ``metadata.kv_layer_groups_manager`` for allocation sizing.
  
-@@ -1154,6 +1239,26 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1154,6 +1241,26 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
              len(group_pointers),
          )
  
@@ -1374,7 +1409,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
      def _needs_per_group_pointers(self, kv_caches: List[torch.Tensor]) -> bool:
          """True when store/retrieve uses per-group pointer tables."""
          if self._is_mixed_format or self.kv_format == KVCacheFormat.DSA_C8_KV:
-@@ -1192,13 +1297,12 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1192,13 +1299,12 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
                  "Unable to determine the format of input kv_caches."
              )
  
@@ -1394,7 +1429,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
  
          if self._is_mixed_format:
              logger.info(
-@@ -1248,7 +1352,9 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1248,7 +1354,9 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
                  len(pointers_list), dtype=torch.int64, device="cpu"
              )
          elif self.kv_format == KVCacheFormat.SEPARATE_KV:
@@ -1405,7 +1440,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
                  self.kv_size = 1
                  flat_layer_count = len(kv_caches)
                  if self.num_layers != flat_layer_count:
-@@ -1593,6 +1699,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1593,6 +1701,14 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
              and len(self.group_kv_cache_pointers) > 0
          )
  
@@ -1420,7 +1455,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
      def _ensure_mp_launch_meta_for_batch(
          self,
          starts: Sequence[int],
-@@ -1620,6 +1734,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1620,6 +1736,8 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          self._initialize_pointers(kvcaches)
          if not self._has_per_group_transfer_infra():
              return
@@ -1429,7 +1464,7 @@ index 84356abbc56f81174fa186a669ea72b8b1a6b6e6..955420578a51380be6cc405296db11b6
          chunk_ranges = list(dict.fromkeys(zip(starts, ends, strict=True)))
          kwargs["mp_launch_meta"] = build_mp_launch_meta(
              self,
-@@ -1652,7 +1768,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
+@@ -1652,7 +1770,11 @@ class VLLMPagedMemNPUConnectorV2(VLLMPagedMemGPUConnectorV2):
          stream = self.store_stream if is_store else self.load_stream
          slot_mappings = kwargs.get("slot_mappings_npu_by_group")
  
@@ -1555,6 +1590,337 @@ index ec18c13b6a991c340f48699a270f45e44bbb836c..d5e061bb6ae1659b69b29621182d8f09
      raise RuntimeError(
          "No available NPU found, please check npu-smi info or set `SOC_VERSION`"
      )
+diff --git a/tests/host/test_boostkit_diff_paths.py b/tests/host/test_boostkit_diff_paths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..685485e3755f066a69c9e6102599aed31cef5ca7
+--- /dev/null
++++ b/tests/host/test_boostkit_diff_paths.py
+@@ -0,0 +1,325 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise the BoostKit connector paths without NPU hardware."""
++
++import logging
++import queue
++import sys
++import threading
++from contextlib import nullcontext
++from types import SimpleNamespace as NS
++from unittest import TestCase
++from unittest.mock import Mock
++
++import test_gdn_mm_bypass as adapter_fixtures
++import test_mooncake_ndr_host as ndr_fixtures
++from _gdn_source import selected_class
++
++ENGINE = "lmcache_ascend/v1/cache_engine.py"
++CONNECTOR = "lmcache_ascend/v1/npu_connector/npu_connectors.py"
++
++
++class CacheEngineInitTests(TestCase):
++    def test_staged_nof_window_config_and_incompatible_modes(self):
++        class Base:
++            def __init__(self, config, *_):
++                self.config = config
++                self.kv_events_enabled = False
++                self.save_only_first_rank = config.first_rank_only
++
++            def _init_gdn_async_store(self):
++                pass
++
++        engine_cls = selected_class(
++            ENGINE,
++            "AscendLMCacheEngine",
++            ("__init__",),
++            {"threading": threading, "queue": queue},
++            parent=Base,
++        )
++
++        def make(flags, *, pd=False, first_rank_only=False):
++            return engine_cls(
++                NS(
++                    get_extra_config_value=flags.get,
++                    enable_pd=pd,
++                    first_rank_only=first_rank_only,
++                    store_async=False,
++                    store_async_max_queue_size=0,
++                ),
++                None,
++                None,
++                None,
++                None,
++                None,
++            )
++
++        nof = {"mooncake_nof_only": True}
++        engine = make(nof)
++        self.assertIsNone(engine.mooncake_ndr_reader)
++        self.assertIsNone(engine._store_queue)
++        self.assertIsNone(engine._store_worker_thread)
++        self.assertEqual(engine._nof_read_batch_chunks, 16)
++        self.assertEqual(
++            make({**nof, "mooncake_nof_read_batch_chunks": 4})._nof_read_batch_chunks, 4
++        )
++        for flags, options in [
++            ({}, {}),
++            ({**nof, "mooncake_ndr_read": True}, {}),
++            (nof, {"pd": True}),
++            (nof, {"first_rank_only": True}),
++        ]:
++            with self.subTest(flags=flags, options=options):
++                self.assertEqual(make(flags, **options)._nof_read_batch_chunks, 0)
++        for value in (-1, True, "8"):
++            with (
++                self.subTest(value=value),
++                self.assertRaisesRegex(ValueError, "nonnegative integer"),
++            ):
++                make({**nof, "mooncake_nof_read_batch_chunks": value})
++
++
++class NDRGroupDescriptionTests(TestCase):
++    def connector_for(
++        self,
++        caches,
++        *,
++        params=None,
++        group=None,
++        hints=None,
++        shared=False,
++        is_310p=False,
++    ):
++        class Format:
++            UNDEFINED = object()
++
++        cls = selected_class(
++            CONNECTOR,
++            "VLLMPagedMemNPUConnectorV2",
++            (
++                "describe_ndr_groups",
++                "requires_grouped_slot_mappings",
++                "_ensure_mp_launch_meta_for_batch",
++            ),
++            {
++                "NDRGroup": lambda layers, packed: NS(layers=layers, packed=packed),
++                "NDRPlane": lambda tensor, group: NS(
++                    tensor=tensor, scheduler_group=group
++                ),
++                "_is_shared_storage_blob": lambda _: shared,
++                "is_310p": lambda: is_310p,
++                "KVCacheFormat": Format,
++                "build_mp_launch_meta": Mock(side_effect=AssertionError("not grouped")),
++            },
++        )
++        if group is None:
++            group = NS(
++                compress_ratio=1,
++                physical_chunk_size=32,
++                dtype="uint8",
++                layer_indices=tuple(range(len(caches))),
++            )
++        obj = cls()
++        obj.kvcaches = None
++        obj.metadata = NS(
++            chunk_size=32, kv_layer_groups_manager=NS(kv_layer_groups=[group])
++        )
++        obj.layout_hints = hints
++        obj.per_group_params = [params] if params is not None else None
++        obj.initialize_kvcaches_ptr = lambda *, kvcaches: setattr(
++            obj, "kvcaches", kvcaches
++        )
++        obj._initialize_pointers = Mock()
++        obj._scheduler_slot_group_for_npu_group = lambda *_: 0
++        obj.kv_format = object()
++        obj._is_mixed_format = True
++        return obj
++
++    def test_keeps_singleton_and_merged_plane_shapes(self):
++        plane = ndr_fixtures.PlaneTensor()
++        companion = ndr_fixtures.PlaneTensor(base=2000)
++
++        class Merged:
++            ndim = 5
++            shape = (2, 4, 16, 1, 8)
++
++            def __getitem__(self, index):
++                return (plane, companion)[index]
++
++        for entry, tensors in [(plane, (plane,)), (Merged(), (plane, companion))]:
++            with self.subTest(tensors=tensors):
++                worker = self.connector_for([entry])
++                (group,) = worker.describe_ndr_groups([entry])
++                self.assertEqual(tuple(p.tensor for p in group.layers[0]), tensors)
++                self.assertFalse(group.packed)
++
++    def test_rejects_layouts_the_writer_cannot_reproduce(self):
++        plane = ndr_fixtures.PlaneTensor()
++        other = ndr_fixtures.PlaneTensor(shape=(4, 16, 4), strides=(64, 4, 1))
++        other.dtype = "different"
++        for caches, options, message in [
++            ([plane], {"is_310p": True}, "310P"),
++            (
++                [plane],
++                {"hints": {"compress_ratios_by_group": [2]}},
++                "compressed KV groups",
++            ),
++            (
++                [plane],
++                {"hints": {"sliding_window_size_by_group": [16]}},
++                "sliding-window",
++            ),
++            ([plane], {"group": NS(compress_ratio=2)}, "full uncompressed"),
++            ([(plane,)], {"shared": True}, "shared reinterpretation"),
++            ([NS(ndim=4)], {}, "Unsupported"),
++            ([plane, other], {}, "different per-plane"),
++            ([other], {}, "Mixed NDR dtypes"),
++            (
++                [(plane,)],
++                {"params": {"scheduler_groups_per_plane": [0], "num_planes": 2}},
++                "writer's pointers",
++            ),
++            (
++                [(plane,)],
++                {
++                    "params": {
++                        "scheduler_groups_per_plane": [0],
++                        "num_planes": 1,
++                        "per_plane_hidden_dim_bytes": [16],
++                    }
++                },
++                "plane bytes",
++            ),
++        ]:
++            with (
++                self.subTest(message=message),
++                self.assertRaisesRegex(ValueError, message),
++            ):
++                self.connector_for(caches, **options).describe_ndr_groups(caches)
++        worker = self.connector_for([plane])
++        worker.metadata.kv_layer_groups_manager = None
++        with self.assertRaisesRegex(ValueError, "initialized KV layer groups"):
++            worker.describe_ndr_groups([plane])
++
++    def test_initialized_layout_and_plain_slots_skip_group_launch_plan(self):
++        worker = self.connector_for([])
++        self.assertTrue(worker.requires_grouped_slot_mappings([]))
++        worker._has_per_group_transfer_infra = lambda: True
++        worker._use_grouped_slot_transfer = Mock(return_value=False)
++        kwargs = {
++            "filtered_slot_mappings_npu": ("filtered",),
++            "slot_valid_prefix_by_group": (4,),
++            "slot_mappings_by_group": ("plain",),
++            "kvcaches": ["kv"],
++        }
++        worker._ensure_mp_launch_meta_for_batch([0], [4], kwargs, stream=None)
++        worker._use_grouped_slot_transfer.assert_called_once_with(("plain",))
++        self.assertNotIn("mp_launch_meta", kwargs)
++
++
++class AdapterBoostKitTests(TestCase):
++    def adapter(self, *, ndr):
++        class Slots(list):
++            def pin_memory(self):
++                return self
++
++            def to(self, **kwargs):
++                return Slots(self)
++
++        class Mask(list):
++            def __setitem__(self, key, value):
++                if isinstance(key, slice):
++                    value = [value] * len(self[key])
++                super().__setitem__(key, value)
++
++        self.slots = Slots([3, 4, 5, 6])
++        self.log = Mock(spec=logging.Logger)
++        cls = selected_class(
++            adapter_fixtures.ADAPTER,
++            "LMCacheAscendConnectorV1Impl",
++            ("register_kv_caches", "wait_for_save"),
++            {
++                "logger": self.log,
++                "has_multiple_scheduler_groups": lambda _: False,
++                "sys": sys,
++                "LMCacheConnectorMetadata": adapter_fixtures.Metadata,
++                "torch": NS(
++                    Tensor=Slots,
++                    long=int,
++                    bool=bool,
++                    ones=lambda n, **_: Mask([True] * n),
++                    npu=NS(Event=Mock(), stream=lambda _: nullcontext()),
++                ),
++                "get_pp_group": lambda: NS(is_last_rank=False),
++            },
++        )
++        worker = cls()
++        worker.config = NS(get_extra_config_value={"mooncake_ndr_read": ndr}.get)
++        worker.kv_role = "kv_both"
++        worker.kv_caches = {"kv": object()}
++        worker._kv_cache_config = None
++        worker.state_layouts = ()
++        worker._block_size = worker._lmcache_chunk_size = 2
++        worker.use_layerwise = worker._state_mtp = False
++        worker._local_persist_skip = Mock(return_value=0)
++        worker._save_state_executions = Mock()
++        worker._replay_finished_stores_after_save = Mock()
++        worker._pd_producer_skip_leading_tokens = lambda skip, _: skip
++        worker._manager = NS(post_init=Mock())
++        worker.lmcache_engine = NS(
++            gpu_connector=NS(store_stream=None),
++            _is_passive=lambda: False,
++            store=Mock(),
++            lookup_unpin=Mock(),
++            configure_mooncake_ndr=Mock(),
++        )
++        return worker
++
++    def test_registers_ndr_only_after_storage_post_init(self):
++        worker = self.adapter(ndr=True)
++        worker.kv_caches = {}
++        order = Mock()
++        order.attach_mock(worker._manager.post_init, "post_init")
++        order.attach_mock(worker.lmcache_engine.configure_mooncake_ndr, "configure")
++        kv = object()
++        worker.register_kv_caches({"kv": kv})
++        self.assertEqual(
++            [call[0] for call in order.mock_calls], ["post_init", "configure"]
++        )
++        worker.lmcache_engine.configure_mooncake_ndr.assert_called_once_with([kv])
++
++    def test_save_preserves_scheduler_slots_and_skips_ndr_backfill(self):
++        for ndr in (False, True):
++            with self.subTest(ndr=ndr):
++                worker = self.adapter(ndr=ndr)
++                req = NS(
++                    req_id="req",
++                    token_ids=[1, 2, 3, 4],
++                    save_spec=NS(can_save=True, skip_leading_tokens=2),
++                    primary_kv_group_idx=0,
++                    num_kv_groups=1,
++                    get_slot_mapping=lambda _: self.slots,
++                    filtered_slot_by_group=None,
++                    slot_valid_prefix_by_group=None,
++                    is_last_prefill=True,
++                    disagg_spec=None,
++                    request_configs=None,
++                )
++                worker._parent = NS(
++                    _get_connector_metadata=lambda req=req: adapter_fixtures.Metadata(
++                        requests=[req]
++                    )
++                )
++                worker.wait_for_save()
++                self.log.exception.assert_not_called()
++                worker.lmcache_engine.store.assert_called_once()
++                args = worker.lmcache_engine.store.call_args.kwargs
++                self.assertEqual(args["slot_mappings_by_group"], (self.slots,))
++                self.assertEqual(args["slot_mappings_npu_by_group"], (self.slots,))
++                self.assertEqual(args["offset"], 2 if ndr else 0)
++                self.assertEqual(args["mask"], [(not ndr), (not ndr), True, True])
++                if ndr:
++                    worker._local_persist_skip.assert_not_called()
++                else:
++                    worker._local_persist_skip.assert_called_once_with(
++                        req, req.token_ids
++                    )
 diff --git a/tests/host/test_gdn_mm_bypass.py b/tests/host/test_gdn_mm_bypass.py
 index 01794d9252f244aa573c4b80e99973a4dd2dc8ce..26d7e73112a0314aafb5f1762ce58e226ee26d45 100644
 --- a/tests/host/test_gdn_mm_bypass.py
@@ -1607,481 +1973,6 @@ index 01794d9252f244aa573c4b80e99973a4dd2dc8ce..26d7e73112a0314aafb5f1762ce58e22
      def test_image_only_completion_has_no_transfer_ack(self):
          obj = worker(0)
          obj._state_mm_native_finished_req_ids = {"image"}
-diff --git a/tests/v1/conftest_ds4.py b/tests/v1/conftest_ds4.py
-index c8405cec070fd868af5a5a5b3d2587c6a443f6b1..f6519322b5d6275a80dcaac8ba4bcd9cee0f483c 100644
---- a/tests/v1/conftest_ds4.py
-+++ b/tests/v1/conftest_ds4.py
-@@ -579,6 +579,7 @@ def make_ascend_adapter_for_load(*, num_kv_groups: int = DS4_NUM_SCHEDULER_GROUP
-     mock_engine.gpu_connector = mock_gpu_connector
-     mock_engine.retrieve.return_value = torch.ones(DS4_CHUNK_SIZE, dtype=torch.bool)
-     adapter._manager = SimpleNamespace(lmcache_engine=mock_engine)
-+    adapter.config = SimpleNamespace(get_extra_config_value=lambda _, default: default)
-     adapter._parent = MagicMock()
-     return adapter
- 
-diff --git a/tests/v1/test_cache_engine_retrieve.py b/tests/v1/test_cache_engine_retrieve.py
-index 5310a352f3c58215b990b61b779437c51eeb659a..2b42c89ab9e8c361816a51de28c03f702c4bc334 100644
---- a/tests/v1/test_cache_engine_retrieve.py
-+++ b/tests/v1/test_cache_engine_retrieve.py
-@@ -7,6 +7,11 @@ from types import SimpleNamespace
- from unittest.mock import Mock
- 
- # Third Party
-+from lmcache.utils import CacheEngineKey
-+from lmcache.v1.storage_backend.connector.mooncakestore_connector import (
-+    MooncakestoreConnector,
-+)
-+import pytest
- import torch
- 
- # First Party
-@@ -69,3 +74,82 @@ def test_retrieve_loads_cache_to_gpu_in_normal_mode():
-     assert torch.all(result)
-     memory_obj_0.ref_count_down.assert_called_once_with()
-     memory_obj_1.ref_count_down.assert_called_once_with()
-+
-+
-+@pytest.mark.parametrize("fault", [None, "miss", "short", "timeout", "scatter"])
-+def test_nof_staged_retrieve_reuses_ddr_and_stops_at_first_gap(fault):
-+    engine = object.__new__(AscendLMCacheEngine)
-+    engine.is_healthy = lambda: True
-+    engine._is_passive = lambda: False
-+    engine._log_kvcache_for_check = lambda **kwargs: None
-+    engine.stats_monitor = SimpleNamespace(
-+        on_retrieve_request=lambda _: _RetrieveStats(), on_retrieve_finished=Mock()
-+    )
-+    engine.async_loading = engine.save_only_first_rank = False
-+    engine.remove_after_retrieve = False
-+    engine.mooncake_ndr_reader = None
-+    engine._nof_read_batch_chunks = 16
-+    engine.config = SimpleNamespace(enable_pd=False)
-+    keys = [CacheEngineKey("test", 1, 0, i, torch.uint8) for i in range(341)]
-+    engine.lookup_pins = {"cold": {"RemoteBackend": keys}}
-+    engine.token_database = SimpleNamespace(
-+        process_tokens=lambda **kwargs: (
-+            (256 * i, 256 * (i + 1), key) for i, key in enumerate(keys)
-+        )
-+    )
-+    connector = Mock(spec=MooncakestoreConnector)
-+    connector.single_token_size = 1
-+    live, copied, batches = set(), [], []
-+    slot_groups = (object(),)
-+    drain = Mock()
-+
-+    def read(keys, location):
-+        assert location == "RemoteBackend"
-+        assert not live  # Previous H2D window returned its DDR before this call.
-+        batches.append(len(keys))
-+        results = []
-+        for i, key in enumerate(keys):
-+            idx = key.chunk_hash
-+            if (fault == "miss" and idx == 20) or fault == "timeout" or i >= 3:
-+                results.append(None)
-+                continue
-+            live.add(idx)
-+            size = 128 if fault == "short" and idx == 20 else 256
-+            results.append(
-+                SimpleNamespace(
-+                    get_size=lambda n=size: n,
-+                    ref_count_down=lambda n=idx: live.remove(n),
-+                )
-+            )
-+        return results
-+
-+    def scatter(objs, starts, ends, **kwargs):
-+        assert kwargs["slot_mappings_npu_by_group"] is slot_groups
-+        assert all(end - start == 256 for start, end in zip(starts, ends, strict=True))
-+        indices = [start // 256 for start in starts]
-+        assert set(indices) <= live
-+        if fault == "scatter":
-+            raise RuntimeError("scatter failed")
-+        copied.extend(indices)
-+
-+    engine.storage_manager = SimpleNamespace(
-+        storage_backends={"RemoteBackend": SimpleNamespace(connection=connector)},
-+        batched_get=read,
-+    )
-+    engine.gpu_connector = SimpleNamespace(
-+        batched_to_gpu=scatter, load_stream=SimpleNamespace(synchronize=drain)
-+    )
-+    tokens = range(len(keys) * 256)
-+    kwargs = {"req_id": "cold", "slot_mappings_npu_by_group": slot_groups}
-+    if fault == "scatter":
-+        with pytest.raises(RuntimeError, match="scatter failed"):
-+            engine.retrieve(tokens, **kwargs)
-+        drain.assert_called_once_with()
-+    else:
-+        mask = engine.retrieve(tokens, **kwargs)
-+        count = {None: 341, "miss": 20, "short": 20, "timeout": 0}[fault]
-+        assert mask[: count * 256].all() and not mask[count * 256 :].any()
-+        assert copied == list(range(count))
-+        drain.assert_not_called()
-+    assert batches[0] == 16 and all(n <= 3 for n in batches[1:])
-+    assert not live
-diff --git a/tests/v1/test_kv_layer_groups_npu.py b/tests/v1/test_kv_layer_groups_npu.py
-index 46a82e1266b5c67ec3cff8d661179bafdb06fd6d..7227254ef8120cd8bbede3966227c16946596343 100644
---- a/tests/v1/test_kv_layer_groups_npu.py
-+++ b/tests/v1/test_kv_layer_groups_npu.py
-@@ -575,3 +575,106 @@ def test_split_sw_physical_chunk_size():
-     by_ratio = {g.compress_ratio: g for g in mgr.kv_layer_groups}
-     assert by_ratio[1].physical_chunk_size == 256
-     assert by_ratio[128].physical_chunk_size == 1
-+
-+
-+@pytest.mark.parametrize("container", [tuple, list])
-+@pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
-+def test_glm_mixed_dtype_indexer_matches_ndr_bytes(
-+    container: type, scale_dtype: torch.dtype
-+) -> None:
-+    """The 21 indexer and 78 MLA layers use actual per-plane byte widths."""
-+    nb, bs, chunk = 2, 128, 256
-+    caches = [
-+        container((
-+            torch.zeros(nb, bs, 1, 128, dtype=torch.float8_e4m3fn, device="cpu"),
-+            torch.zeros(nb, bs, 1, 1, dtype=scale_dtype, device="cpu"),
-+        ))
-+        for _ in range(21)
-+    ]
-+    caches.extend(
-+        (torch.zeros(nb, bs, 1, 656, dtype=torch.float8_e4m3fn, device="cpu"),)
-+        for _ in range(78)
-+    )
-+    assert KVCacheFormat.detect([caches[0]]) == KVCacheFormat.MULTI_PLANE_KV
-+    manager = _make_ascend_format_manager(
-+        caches, KVCacheFormat.detect(caches), nb,
-+        lmcache_logical_chunk_size=chunk,
-+    )
-+    metadata = _make_metadata(
-+        manager, use_mla=True, chunk_size=chunk, kv_dtype=torch.float8_e4m3fn
-+    )
-+    assert metadata.get_dtypes() == [torch.uint8, torch.float8_e4m3fn]
-+    assert manager.kv_layer_groups[0].shape_desc.element_size == 1
-+    writer_sizes = [
-+        shape.numel() * dtype.itemsize
-+        for shape, dtype in zip(metadata.get_shapes(), metadata.get_dtypes(), strict=True)
-+    ]
-+    plane_bytes = [128, torch.empty((), dtype=scale_dtype).element_size()]
-+    assert writer_sizes == [
-+        21 * chunk * sum(plane_bytes),
-+        78 * chunk * 656,
-+    ]
-+    params = _derive_group_params(
-+        caches[0], KVCacheFormat.detect([caches[0]]),
-+        manager.kv_layer_groups[0].shape_desc,
-+        num_tokens=chunk,
-+    )
-+    assert params["num_planes"] == 2
-+    assert params["per_plane_hidden_dim_bytes"] == plane_bytes
-+    assert params["per_plane_block_sizes"] == [bs, bs]
-+    assert npu_connectors._pointers_for_entry(
-+        caches[0], KVCacheFormat.MULTI_PLANE_KV
-+    ) == [t.data_ptr() for t in caches[0]]
-+
-+
-+def test_mixed_dtype_pair_does_not_change_homogeneous_mla_or_shared_blob() -> None:
-+    k = torch.zeros(2, 128, 1, 128, dtype=torch.float16, device="cpu")
-+    rope = torch.zeros(2, 128, 1, 64, dtype=torch.float16, device="cpu")
-+    assert KVCacheFormat.detect([(k, rope)]) == KVCacheFormat.MLA_KV
-+    # Reinterpretations of the same allocation are not independent payloads.
-+    blob = torch.zeros(2, 128, 1, 128, dtype=torch.float32, device="cpu")
-+    alias = blob.view(torch.int8)
-+    assert _is_shared_storage_blob((blob, alias))
-+    assert KVCacheFormat.detect([(blob, alias)]) != KVCacheFormat.MULTI_PLANE_KV
-+    c8 = (
-+        k, rope,
-+        torch.zeros(2, 128, 1, 128, dtype=torch.int8, device="cpu"),
-+        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="cpu"),
-+    )
-+    assert KVCacheFormat.detect([c8]) == KVCacheFormat.DSA_C8_KV
-+
-+
-+@pytest.mark.parametrize("with_mla", [False, True])
-+def test_ndr_mixed_dtype_plane_sizes_on_npu(with_mla: bool) -> None:
-+    """Real descriptor construction agrees with metadata before HBM registration."""
-+    if not hasattr(torch, "npu") or not torch.npu.is_available():
-+        pytest.skip("Ascend NPU is required")
-+    caches = [(
-+        torch.zeros(2, 128, 1, 128, dtype=torch.float8_e4m3fn, device="npu"),
-+        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="npu"),
-+    )]
-+    if with_mla:
-+        caches.append((
-+            torch.zeros(2, 128, 1, 656, dtype=torch.float8_e4m3fn, device="npu"),
-+        ))
-+    connector = VLLMPagedMemNPUConnectorV2(
-+        hidden_dim_size=656, num_layers=len(caches), use_gpu=False, use_mla=True
-+    )
-+    connector.metadata = _make_metadata(
-+        None, use_mla=True, chunk_size=256, kv_dtype=torch.float8_e4m3fn
-+    )
-+    groups = connector.describe_ndr_groups(caches)
-+    writer_sizes = [
-+        shape.numel() * dtype.itemsize
-+        for shape, dtype in zip(
-+            connector.metadata.get_shapes(),
-+            connector.metadata.get_dtypes(), strict=True,
-+        )
-+    ]
-+    ndr_sizes = [
-+        sum(p.token_bytes for p in group.ordered_planes()) * 256
-+        for group in groups
-+    ]
-+    assert writer_sizes == ndr_sizes
-+    assert ndr_sizes == ([132 * 256, 656 * 256] if with_mla else [132 * 256])
-+    assert connector.per_group_params[0]["per_plane_hidden_dim_bytes"] == [128, 4]
-diff --git a/tests/v1/test_multi_group_vllm_adapter.py b/tests/v1/test_multi_group_vllm_adapter.py
-index 11155e5eec9fdb8b4d355918846c68caef582d38..233d8f31972c8d98914babd0395e2817ac385e92 100644
---- a/tests/v1/test_multi_group_vllm_adapter.py
-+++ b/tests/v1/test_multi_group_vllm_adapter.py
-@@ -650,6 +650,78 @@ def test_request_tracker_from_new_request(
-     assert len(tracker.token_ids) == 32
- 
- 
-+def test_chunked_prefill_keeps_scheduler_blocks_after_empty_alloc_callback() -> None:
-+    adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
-+    adapter.kv_role = "kv_producer"
-+    adapter.force_skip_save = False
-+    adapter.lookup_client = SimpleNamespace(clear_lookup_status=lambda _: None)
-+    adapter.config = SimpleNamespace(priority_limit=None, save_decode_cache=False)
-+    adapter._num_kv_groups = 2
-+    adapter._block_sizes_by_group = (128, 128)
-+    adapter._compress_ratios_by_group = (1, 1)
-+    adapter._sliding_window_size_by_group = None
-+    adapter._state_primary_kv_group_idx = None
-+    adapter._state_speculative_blocks_by_group = (0, 0)
-+    adapter._lmcache_chunk_size = 256
-+    adapter._discard_partial_chunks = True
-+    adapter._requests_priority = {}
-+    adapter._request_trackers = {}
-+    adapter._unfinished_requests = {}
-+    adapter._allocated_blocks = {}
-+    adapter.load_specs = {}
-+
-+    req_id = "long-prefill"
-+    step_tokens = 16384
-+    first_blocks = (list(range(1, 129)), list(range(513, 641)))
-+    next_blocks = (list(range(129, 257)), list(range(641, 769)))
-+    prompt = list(range(3 * step_tokens))
-+    request = SimpleNamespace(
-+        request_id=req_id,
-+        req_id=req_id,
-+        num_computed_tokens=0,
-+        prompt_token_ids=prompt,
-+        all_token_ids=prompt,
-+        sampling_params=None,
-+        block_ids=first_blocks,
-+    )
-+    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([], []))
-+    adapter.update_state_after_alloc(request, 0, blocks=empty_blocks)
-+    first_meta = adapter.build_connector_meta(
-+        SimpleNamespace(
-+            finished_req_ids=set(),
-+            scheduled_new_reqs=[request],
-+            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
-+            num_scheduled_tokens={req_id: step_tokens},
-+        )
-+    )
-+
-+    request.num_computed_tokens = step_tokens
-+    second_meta = adapter.build_connector_meta(
-+        SimpleNamespace(
-+            finished_req_ids=set(),
-+            scheduled_new_reqs=[],
-+            scheduled_cached_reqs=SimpleNamespace(
-+                req_ids=[req_id],
-+                resumed_req_ids=set(),
-+                new_block_ids=[next_blocks],
-+                num_computed_tokens=[step_tokens],
-+            ),
-+            num_scheduled_tokens={req_id: step_tokens},
-+        )
-+    )
-+
-+    (first,) = first_meta.requests
-+    (second,) = second_meta.requests
-+    assert first.allocated_block_ids_by_group == first_blocks
-+    assert first.save_spec.can_save
-+    assert second.save_spec.can_save
-+    assert second.save_spec.skip_leading_tokens == step_tokens
-+    for group, (prefix, tail) in enumerate(zip(first_blocks, next_blocks, strict=True)):
-+        assert second.allocated_block_ids_by_group[group] == prefix + tail
-+        expected = torch.arange(prefix[0] * 128, (tail[-1] + 1) * 128)
-+        assert torch.equal(second.get_slot_mapping(group), expected)
-+
-+
- def _make_record_failed_blocks_adapter(*, block_size: int = 128):
-     adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
-     adapter._block_size = block_size
-diff --git a/tests/v1/test_npu_connector_multi_group_load.py b/tests/v1/test_npu_connector_multi_group_load.py
-index 85a80a484c597bf6a4215028545e6b06a4ec0bd3..de50c5cd874d814d1d0c0fb6aaa69a744d19e6f5 100644
---- a/tests/v1/test_npu_connector_multi_group_load.py
-+++ b/tests/v1/test_npu_connector_multi_group_load.py
-@@ -69,6 +69,46 @@ def test_start_load_kv_single_group_delegates_to_super() -> None:
-         mock_super.assert_called_once()
- 
- 
-+def test_start_load_kv_mixed_layout_with_one_scheduler_group() -> None:
-+    """Cold DDR reads require grouped slots even before NPU pointers exist."""
-+    if not npu_available():
-+        pytest.skip("NPU not available")
-+    # First Party
-+    from lmcache_ascend.v1.kv_format import KVCacheFormat
-+    from lmcache_ascend.v1.npu_connector.npu_connectors import (
-+        VLLMPagedMemNPUConnectorV2,
-+    )
-+    from lmcache_ascend.v1.slot_mapping_utils import build_filtered_slot_mappings
-+
-+    adapter = make_ascend_adapter_for_load(num_kv_groups=1)
-+    connector = VLLMPagedMemNPUConnectorV2(
-+        hidden_dim_size=16, num_layers=2, use_mla=True
-+    )
-+    adapter.lmcache_engine.gpu_connector = connector
-+    plane = torch.zeros(2, 4, 16)
-+    adapter.kv_caches = {"layout_a": (plane,), "layout_b": (plane, plane)}
-+    assert connector.kv_format == KVCacheFormat.UNDEFINED
-+
-+    request = make_load_req_meta(num_kv_groups=1, primary_kv_group_idx=0)
-+    request.filtered_slot_by_group, request.slot_valid_prefix_by_group = (
-+        build_filtered_slot_mappings(request.slot_mappings_by_group)
-+    )
-+    adapter._parent._get_connector_metadata.return_value = LMCacheConnectorMetadata(
-+        requests=[request]
-+    )
-+
-+    adapter.start_load_kv(make_forward_context())
-+
-+    adapter.lmcache_engine.retrieve.assert_called_once()
-+    kwargs = adapter.lmcache_engine.retrieve.call_args.kwargs
-+    (slots,) = kwargs["slot_mappings_npu_by_group"]
-+    (filtered_slots,) = kwargs["filtered_slot_mappings_npu"]
-+    assert kwargs["slot_mapping"] is slots
-+    assert torch.equal(slots.cpu(), request.slot_mapping)
-+    assert torch.equal(filtered_slots.cpu(), request.filtered_slot_by_group[0])
-+    assert kwargs["slot_valid_prefix_by_group"] is request.slot_valid_prefix_by_group
-+
-+
- def test_start_load_kv_skips_requests_without_load_spec() -> None:
-     if not npu_available():
-         pytest.skip("NPU not available")
-diff --git a/tests/v1/test_npu_connector_utils.py b/tests/v1/test_npu_connector_utils.py
-index c1ff1034e8a99be5cd2c0de15c9a0d8d01c52e92..9e2d3fe375333c0d4f9ddab9e5221efb09be8920 100644
---- a/tests/v1/test_npu_connector_utils.py
-+++ b/tests/v1/test_npu_connector_utils.py
-@@ -4,11 +4,20 @@
- # Future
- from __future__ import annotations
- 
-+# Standard
-+from types import SimpleNamespace
-+
- # Third Party
-+import pytest
- import torch
- 
- # First Party
--from lmcache_ascend.v1.npu_connector.npu_connectors import VLLMPagedMemNPUConnectorV2
-+from lmcache_ascend.v1.kv_format import KVCacheFormat, MultiPlaneBundle
-+from lmcache_ascend.v1.npu_connector.npu_connectors import (
-+    VLLMPagedMemNPUConnectorV2,
-+    _derive_group_params,
-+    _pointers_for_entry,
-+)
- from lmcache_ascend.v1.npu_connector.utils import (
-     _maybe_permute,
-     permute_kv_caches_to_contiguous,
-@@ -47,3 +56,80 @@ def test_initialize_kvcaches_ptr_uses_ascend_permute() -> None:
-     connector.initialize_kvcaches_ptr(kvcaches=kv)
-     assert connector.kvcaches is not None
-     assert len(connector.kvcaches) == 1
-+
-+
-+@pytest.mark.parametrize("width", [129, 656])
-+def test_singleton_tuple_preserves_plane_and_writer_bytes(width: int) -> None:
-+    """GLM single-plane groups keep one pointer and the full token payload."""
-+    plane = torch.zeros((2, 4, 1, width), dtype=torch.float8_e4m3fn, device="cpu")
-+    result = permute_kv_caches_to_contiguous([(plane,)])
-+    assert isinstance(result[0], tuple)
-+    assert len(result[0]) == 1
-+    actual = result[0][0]
-+    assert actual.data_ptr() == plane.data_ptr()
-+    assert actual.shape == plane.shape
-+    assert actual.dtype == plane.dtype
-+    fmt = KVCacheFormat.detect(result, use_mla=True)
-+    assert fmt == KVCacheFormat.SEPARATE_KV
-+    assert _pointers_for_entry(result[0], fmt) == [plane.data_ptr()]
-+    assert _pointers_for_entry(result[0], fmt, multi_plane=True) == [plane.data_ptr()]
-+    params = _derive_group_params(
-+        result[0], fmt, SimpleNamespace(nb=2, bs=4, kv_size=1)
-+    )
-+    assert params["num_planes"] == 1
-+    assert params["per_plane_hidden_dim_bytes"] == [width * plane.element_size()]
-+
-+
-+def test_singleton_pool_view_preserves_offset_and_stride() -> None:
-+    backing = torch.zeros((3, 6, 1, 8), device="cpu")
-+    plane = backing[1:, :4]
-+    result = permute_kv_caches_to_contiguous([(plane,)])[0][0]
-+    assert result.data_ptr() == plane.data_ptr()
-+    assert result.storage_offset() == plane.storage_offset()
-+    assert result.stride() == plane.stride()
-+    assert result.shape == plane.shape
-+
-+
-+def test_singleton_fix_preserves_c8_bundle_tag_and_scale() -> None:
-+    indexer = torch.zeros((2, 4, 1, 128), dtype=torch.int8, device="cpu")
-+    scale = torch.zeros((2, 4, 1, 1), dtype=torch.float32, device="cpu")
-+    result = permute_kv_caches_to_contiguous([MultiPlaneBundle((indexer, scale))])[0]
-+    assert isinstance(result, MultiPlaneBundle)
-+    assert len(result) == 2
-+    assert [t.data_ptr() for t in result] == [indexer.data_ptr(), scale.data_ptr()]
-+    assert [t.dtype for t in result] == [torch.int8, torch.float32]
-+
-+
-+@pytest.mark.parametrize("entry", [(), (None,)])
-+def test_invalid_single_plane_entries_remain_rejected(entry: tuple) -> None:
-+    with pytest.raises(ValueError):
-+        permute_kv_caches_to_contiguous([entry])
-+
-+
-+def test_singleton_group_initializes_ndr_planes_on_npu() -> None:
-+    """Exercise real pointer initialization and NDR descriptors when NPU is available."""
-+    if not hasattr(torch, "npu") or not torch.npu.is_available():
-+        pytest.skip("Ascend NPU is required")
-+    connector = VLLMPagedMemNPUConnectorV2(
-+        hidden_dim_size=656, num_layers=1, use_gpu=False, use_mla=True
-+    )
-+    plane = torch.zeros((2, 4, 1, 656), dtype=torch.float16, device="npu")
-+    group = SimpleNamespace(
-+        layer_indices=[0],
-+        shape_desc=SimpleNamespace(nb=2, bs=4, kv_size=1, block_stride_elems=0),
-+        dtype=plane.dtype,
-+        compress_ratio=1,
-+        physical_chunk_size=4,
-+    )
-+    connector.metadata = SimpleNamespace(
-+        chunk_size=4,
-+        kv_layer_groups_manager=SimpleNamespace(kv_layer_groups=[group]),
-+    )
-+    groups = connector.describe_ndr_groups([(plane,)])
-+    assert connector.kv_size == 1
-+    assert connector.kv_cache_pointers.tolist() == [plane.data_ptr()]
-+    assert len(groups) == 1
-+    assert len(groups[0].layers[0]) == 1
-+    ndr_plane = groups[0].layers[0][0]
-+    assert ndr_plane.tensor.data_ptr() == plane.data_ptr()
-+    assert ndr_plane.token_bytes == 656 * plane.element_size()
-diff --git a/tests/v1/test_state_integration.py b/tests/v1/test_state_integration.py
-index f68ae802754934a549a5bc0c162005e7257bfe74..7cb157f2b502ee4073ae5458fa475fb69e129bf4 100644
---- a/tests/v1/test_state_integration.py
-+++ b/tests/v1/test_state_integration.py
-@@ -214,6 +214,7 @@ def _load_worker(monkeypatch, ret_mask=None):
-     worker._manager = SimpleNamespace(lmcache_engine=engine)
-     worker._failed_state_loads = set()
-     worker._finished_state_loads = set()
-+    worker.kv_role = "kv_both"
-     worker.state_layouts = (layout,)
-     worker.state_kv_caches = {"gdn": runtime}
-     worker._lmcache_chunk_size = 16
 diff --git a/tests/host/test_kv_layout_host.py b/tests/host/test_kv_layout_host.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..4266cb3193e1616869998aea837fc121b4dd2e7a
@@ -2324,10 +2215,10 @@ index 0000000000000000000000000000000000000000..4266cb3193e1616869998aea837fc121
 +                flatten.build_flat_kv_caches(payload, config)
 diff --git a/tests/host/test_mooncake_engine_host.py b/tests/host/test_mooncake_engine_host.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..694b0d0fc39d5e947fd6dd2af36b403c907ae20d
+index 0000000000000000000000000000000000000000..0ef7c2f7b375a4a8e2d685a7a9eada7669268370
 --- /dev/null
 +++ b/tests/host/test_mooncake_engine_host.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,191 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Host regressions for NoF backend selection, DDR ownership, and shutdown."""
 +
@@ -2479,6 +2370,10 @@ index 0000000000000000000000000000000000000000..694b0d0fc39d5e947fd6dd2af36b403c
 +                self.flags.clear()
 +                self.flags[mode] = True
 +                self.engine._store_queue = queue.Queue(maxsize=1)
++                self.engine.is_store_async = True
++                self.engine._store_stop_sent = False
++                self.engine._store_cv = threading.Condition()
++                self.engine._pending_store_reqs = {}
 +                worker = NS(join=Mock(side_effect=lambda *, timeout: events.append(("join", timeout))),
 +                            is_alive=Mock(return_value=False))
 +                self.engine._store_worker_thread = worker
@@ -2495,8 +2390,26 @@ index 0000000000000000000000000000000000000000..694b0d0fc39d5e947fd6dd2af36b403c
 +                    self.assertEqual(events, [("join", 10), "lookup", "allocator"])
 +                    closer.assert_not_called()
 +                else:
-+                    self.assertEqual(events, [("join", None), "lookup", "remote", "allocator"])
++                    self.assertTrue(0 <= events[0][1] <= 10)
++                    self.assertEqual(events[1:], ["lookup", "remote", "allocator"])
 +                    closer.assert_called_once()
++
++    def test_nof_close_retries_without_freeing_live_worker_resources(self):
++        self.flags["mooncake_nof_only"] = True
++        self.engine.is_store_async = True
++        self.engine._store_stop_sent = False
++        self.engine._store_cv = threading.Condition()
++        self.engine._pending_store_reqs = {}
++        self.engine._store_queue = queue.Queue(maxsize=1)
++        self.engine._store_worker_thread = Mock()
++        self.engine._store_worker_thread.is_alive.side_effect = [True, False]
++        with self.assertRaises(TimeoutError):
++            self.engine.close()
++        self.connector.close_direct_io.assert_not_called()
++        self.engine.closed.assert_not_called()
++        self.engine.close()
++        self.connector.close_direct_io.assert_called_once()
++        self.engine.closed.assert_called_once()
 diff --git a/tests/host/test_mooncake_ndr_host.py b/tests/host/test_mooncake_ndr_host.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..14b526144fd7327fa3f17e6991594a2f16d4e758
@@ -2961,6 +2874,155 @@ index 0000000000000000000000000000000000000000..8f81b414dbc9ace716e00f8358eb472f
 +                    self.assertEqual(
 +                        (root / "lmcache_ascend" / output.name).read_bytes(), output.read_bytes()
 +                    )
+diff --git a/tests/v1/conftest_ds4.py b/tests/v1/conftest_ds4.py
+index c8405cec070fd868af5a5a5b3d2587c6a443f6b1..f6519322b5d6275a80dcaac8ba4bcd9cee0f483c 100644
+--- a/tests/v1/conftest_ds4.py
++++ b/tests/v1/conftest_ds4.py
+@@ -579,6 +579,7 @@ def make_ascend_adapter_for_load(*, num_kv_groups: int = DS4_NUM_SCHEDULER_GROUP
+     mock_engine.gpu_connector = mock_gpu_connector
+     mock_engine.retrieve.return_value = torch.ones(DS4_CHUNK_SIZE, dtype=torch.bool)
+     adapter._manager = SimpleNamespace(lmcache_engine=mock_engine)
++    adapter.config = SimpleNamespace(get_extra_config_value=lambda _, default: default)
+     adapter._parent = MagicMock()
+     return adapter
+ 
+diff --git a/tests/v1/test_boostkit_host_coverage.py b/tests/v1/test_boostkit_host_coverage.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb5b0c50ed4f6d611c485eaa389e935e5e3c67b3
+--- /dev/null
++++ b/tests/v1/test_boostkit_host_coverage.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Include BoostKit host regressions in the regular NPU pytest coverage run."""
++
++import unittest
++from pathlib import Path
++
++import pytest
++
++
++@pytest.mark.parametrize(
++    "test_name",
++    [
++        "test_boostkit_diff_paths",
++        "test_kv_layout_host",
++        "test_mooncake_engine_host",
++        "test_mooncake_ndr_host",
++        "test_soc_detection_host",
++        (
++            "test_gdn_mm_bypass.MultimodalBypassTest."
++            "test_consumer_with_async_store_config_does_not_report_send_ack"
++        ),
++    ],
++)
++def test_boostkit_host_suite(monkeypatch, test_name):
++    host = Path(__file__).resolve().parents[1] / "host"
++    monkeypatch.syspath_prepend(str(host))
++    suite = unittest.TestLoader().loadTestsFromName(test_name)
++    result = unittest.TestResult()
++    suite.run(result)
++    assert result.testsRun, f"No host tests collected for {test_name}"
++    errors = result.errors + result.failures
++    assert not errors, "\n\n".join(f"{case}\n{detail}" for case, detail in errors)
+diff --git a/tests/v1/test_cache_engine_retrieve.py b/tests/v1/test_cache_engine_retrieve.py
+index 5310a352f3c58215b990b61b779437c51eeb659a..2b42c89ab9e8c361816a51de28c03f702c4bc334 100644
+--- a/tests/v1/test_cache_engine_retrieve.py
++++ b/tests/v1/test_cache_engine_retrieve.py
+@@ -7,6 +7,11 @@ from types import SimpleNamespace
+ from unittest.mock import Mock
+ 
+ # Third Party
++from lmcache.utils import CacheEngineKey
++from lmcache.v1.storage_backend.connector.mooncakestore_connector import (
++    MooncakestoreConnector,
++)
++import pytest
+ import torch
+ 
+ # First Party
+@@ -69,3 +74,82 @@ def test_retrieve_loads_cache_to_gpu_in_normal_mode():
+     assert torch.all(result)
+     memory_obj_0.ref_count_down.assert_called_once_with()
+     memory_obj_1.ref_count_down.assert_called_once_with()
++
++
++@pytest.mark.parametrize("fault", [None, "miss", "short", "timeout", "scatter"])
++def test_nof_staged_retrieve_reuses_ddr_and_stops_at_first_gap(fault):
++    engine = object.__new__(AscendLMCacheEngine)
++    engine.is_healthy = lambda: True
++    engine._is_passive = lambda: False
++    engine._log_kvcache_for_check = lambda **kwargs: None
++    engine.stats_monitor = SimpleNamespace(
++        on_retrieve_request=lambda _: _RetrieveStats(), on_retrieve_finished=Mock()
++    )
++    engine.async_loading = engine.save_only_first_rank = False
++    engine.remove_after_retrieve = False
++    engine.mooncake_ndr_reader = None
++    engine._nof_read_batch_chunks = 16
++    engine.config = SimpleNamespace(enable_pd=False)
++    keys = [CacheEngineKey("test", 1, 0, i, torch.uint8) for i in range(341)]
++    engine.lookup_pins = {"cold": {"RemoteBackend": keys}}
++    engine.token_database = SimpleNamespace(
++        process_tokens=lambda **kwargs: (
++            (256 * i, 256 * (i + 1), key) for i, key in enumerate(keys)
++        )
++    )
++    connector = Mock(spec=MooncakestoreConnector)
++    connector.single_token_size = 1
++    live, copied, batches = set(), [], []
++    slot_groups = (object(),)
++    drain = Mock()
++
++    def read(keys, location):
++        assert location == "RemoteBackend"
++        assert not live  # Previous H2D window returned its DDR before this call.
++        batches.append(len(keys))
++        results = []
++        for i, key in enumerate(keys):
++            idx = key.chunk_hash
++            if (fault == "miss" and idx == 20) or fault == "timeout" or i >= 3:
++                results.append(None)
++                continue
++            live.add(idx)
++            size = 128 if fault == "short" and idx == 20 else 256
++            results.append(
++                SimpleNamespace(
++                    get_size=lambda n=size: n,
++                    ref_count_down=lambda n=idx: live.remove(n),
++                )
++            )
++        return results
++
++    def scatter(objs, starts, ends, **kwargs):
++        assert kwargs["slot_mappings_npu_by_group"] is slot_groups
++        assert all(end - start == 256 for start, end in zip(starts, ends, strict=True))
++        indices = [start // 256 for start in starts]
++        assert set(indices) <= live
++        if fault == "scatter":
++            raise RuntimeError("scatter failed")
++        copied.extend(indices)
++
++    engine.storage_manager = SimpleNamespace(
++        storage_backends={"RemoteBackend": SimpleNamespace(connection=connector)},
++        batched_get=read,
++    )
++    engine.gpu_connector = SimpleNamespace(
++        batched_to_gpu=scatter, load_stream=SimpleNamespace(synchronize=drain)
++    )
++    tokens = range(len(keys) * 256)
++    kwargs = {"req_id": "cold", "slot_mappings_npu_by_group": slot_groups}
++    if fault == "scatter":
++        with pytest.raises(RuntimeError, match="scatter failed"):
++            engine.retrieve(tokens, **kwargs)
++        drain.assert_called_once_with()
++    else:
++        mask = engine.retrieve(tokens, **kwargs)
++        count = {None: 341, "miss": 20, "short": 20, "timeout": 0}[fault]
++        assert mask[: count * 256].all() and not mask[count * 256 :].any()
++        assert copied == list(range(count))
++        drain.assert_not_called()
++    assert batches[0] == 16 and all(n <= 3 for n in batches[1:])
++    assert not live
 diff --git a/tests/v1/test_host_mmap_allocator.py b/tests/v1/test_host_mmap_allocator.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..c9a69521a262592d2fdecd7e50e5b57a017358b8
@@ -3034,372 +3096,367 @@ index 0000000000000000000000000000000000000000..c9a69521a262592d2fdecd7e50e5b57a
 +    monkeypatch.setenv("LMCACHE_ASCEND_CPU_ALLOCATOR", "unsupported")
 +    with pytest.raises(RuntimeError, match="must be acl or mmap"):
 +        c_ops.alloc_pinned_ptr(4096, 0)
-diff --git a/tests/host/test_boostkit_diff_paths.py b/tests/host/test_boostkit_diff_paths.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..685485e3755f066a69c9e6102599aed31cef5ca7
---- /dev/null
-+++ b/tests/host/test_boostkit_diff_paths.py
-@@ -0,0 +1,325 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Exercise the BoostKit connector paths without NPU hardware."""
-+
-+import logging
-+import queue
-+import sys
-+import threading
-+from contextlib import nullcontext
-+from types import SimpleNamespace as NS
-+from unittest import TestCase
-+from unittest.mock import Mock
-+
-+import test_gdn_mm_bypass as adapter_fixtures
-+import test_mooncake_ndr_host as ndr_fixtures
-+from _gdn_source import selected_class
-+
-+ENGINE = "lmcache_ascend/v1/cache_engine.py"
-+CONNECTOR = "lmcache_ascend/v1/npu_connector/npu_connectors.py"
+diff --git a/tests/v1/test_kv_layer_groups_npu.py b/tests/v1/test_kv_layer_groups_npu.py
+index 46a82e1266b5c67ec3cff8d661179bafdb06fd6d..7227254ef8120cd8bbede3966227c16946596343 100644
+--- a/tests/v1/test_kv_layer_groups_npu.py
++++ b/tests/v1/test_kv_layer_groups_npu.py
+@@ -575,3 +575,106 @@ def test_split_sw_physical_chunk_size():
+     by_ratio = {g.compress_ratio: g for g in mgr.kv_layer_groups}
+     assert by_ratio[1].physical_chunk_size == 256
+     assert by_ratio[128].physical_chunk_size == 1
 +
 +
-+class CacheEngineInitTests(TestCase):
-+    def test_staged_nof_window_config_and_incompatible_modes(self):
-+        class Base:
-+            def __init__(self, config, *_):
-+                self.config = config
-+                self.kv_events_enabled = False
-+                self.save_only_first_rank = config.first_rank_only
++@pytest.mark.parametrize("container", [tuple, list])
++@pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
++def test_glm_mixed_dtype_indexer_matches_ndr_bytes(
++    container: type, scale_dtype: torch.dtype
++) -> None:
++    """The 21 indexer and 78 MLA layers use actual per-plane byte widths."""
++    nb, bs, chunk = 2, 128, 256
++    caches = [
++        container((
++            torch.zeros(nb, bs, 1, 128, dtype=torch.float8_e4m3fn, device="cpu"),
++            torch.zeros(nb, bs, 1, 1, dtype=scale_dtype, device="cpu"),
++        ))
++        for _ in range(21)
++    ]
++    caches.extend(
++        (torch.zeros(nb, bs, 1, 656, dtype=torch.float8_e4m3fn, device="cpu"),)
++        for _ in range(78)
++    )
++    assert KVCacheFormat.detect([caches[0]]) == KVCacheFormat.MULTI_PLANE_KV
++    manager = _make_ascend_format_manager(
++        caches, KVCacheFormat.detect(caches), nb,
++        lmcache_logical_chunk_size=chunk,
++    )
++    metadata = _make_metadata(
++        manager, use_mla=True, chunk_size=chunk, kv_dtype=torch.float8_e4m3fn
++    )
++    assert metadata.get_dtypes() == [torch.uint8, torch.float8_e4m3fn]
++    assert manager.kv_layer_groups[0].shape_desc.element_size == 1
++    writer_sizes = [
++        shape.numel() * dtype.itemsize
++        for shape, dtype in zip(metadata.get_shapes(), metadata.get_dtypes(), strict=True)
++    ]
++    plane_bytes = [128, torch.empty((), dtype=scale_dtype).element_size()]
++    assert writer_sizes == [
++        21 * chunk * sum(plane_bytes),
++        78 * chunk * 656,
++    ]
++    params = _derive_group_params(
++        caches[0], KVCacheFormat.detect([caches[0]]),
++        manager.kv_layer_groups[0].shape_desc,
++        num_tokens=chunk,
++    )
++    assert params["num_planes"] == 2
++    assert params["per_plane_hidden_dim_bytes"] == plane_bytes
++    assert params["per_plane_block_sizes"] == [bs, bs]
++    assert npu_connectors._pointers_for_entry(
++        caches[0], KVCacheFormat.MULTI_PLANE_KV
++    ) == [t.data_ptr() for t in caches[0]]
 +
-+            def _init_gdn_async_store(self):
-+                pass
 +
-+        engine_cls = selected_class(
-+            ENGINE,
-+            "AscendLMCacheEngine",
-+            ("__init__",),
-+            {"threading": threading, "queue": queue},
-+            parent=Base,
++def test_mixed_dtype_pair_does_not_change_homogeneous_mla_or_shared_blob() -> None:
++    k = torch.zeros(2, 128, 1, 128, dtype=torch.float16, device="cpu")
++    rope = torch.zeros(2, 128, 1, 64, dtype=torch.float16, device="cpu")
++    assert KVCacheFormat.detect([(k, rope)]) == KVCacheFormat.MLA_KV
++    # Reinterpretations of the same allocation are not independent payloads.
++    blob = torch.zeros(2, 128, 1, 128, dtype=torch.float32, device="cpu")
++    alias = blob.view(torch.int8)
++    assert _is_shared_storage_blob((blob, alias))
++    assert KVCacheFormat.detect([(blob, alias)]) != KVCacheFormat.MULTI_PLANE_KV
++    c8 = (
++        k, rope,
++        torch.zeros(2, 128, 1, 128, dtype=torch.int8, device="cpu"),
++        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="cpu"),
++    )
++    assert KVCacheFormat.detect([c8]) == KVCacheFormat.DSA_C8_KV
++
++
++@pytest.mark.parametrize("with_mla", [False, True])
++def test_ndr_mixed_dtype_plane_sizes_on_npu(with_mla: bool) -> None:
++    """Real descriptor construction agrees with metadata before HBM registration."""
++    if not hasattr(torch, "npu") or not torch.npu.is_available():
++        pytest.skip("Ascend NPU is required")
++    caches = [(
++        torch.zeros(2, 128, 1, 128, dtype=torch.float8_e4m3fn, device="npu"),
++        torch.zeros(2, 128, 1, 1, dtype=torch.float32, device="npu"),
++    )]
++    if with_mla:
++        caches.append((
++            torch.zeros(2, 128, 1, 656, dtype=torch.float8_e4m3fn, device="npu"),
++        ))
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=656, num_layers=len(caches), use_gpu=False, use_mla=True
++    )
++    connector.metadata = _make_metadata(
++        None, use_mla=True, chunk_size=256, kv_dtype=torch.float8_e4m3fn
++    )
++    groups = connector.describe_ndr_groups(caches)
++    writer_sizes = [
++        shape.numel() * dtype.itemsize
++        for shape, dtype in zip(
++            connector.metadata.get_shapes(),
++            connector.metadata.get_dtypes(), strict=True,
 +        )
++    ]
++    ndr_sizes = [
++        sum(p.token_bytes for p in group.ordered_planes()) * 256
++        for group in groups
++    ]
++    assert writer_sizes == ndr_sizes
++    assert ndr_sizes == ([132 * 256, 656 * 256] if with_mla else [132 * 256])
++    assert connector.per_group_params[0]["per_plane_hidden_dim_bytes"] == [128, 4]
+diff --git a/tests/v1/test_multi_group_vllm_adapter.py b/tests/v1/test_multi_group_vllm_adapter.py
+index 11155e5eec9fdb8b4d355918846c68caef582d38..233d8f31972c8d98914babd0395e2817ac385e92 100644
+--- a/tests/v1/test_multi_group_vllm_adapter.py
++++ b/tests/v1/test_multi_group_vllm_adapter.py
+@@ -650,6 +650,78 @@ def test_request_tracker_from_new_request(
+     assert len(tracker.token_ids) == 32
+ 
+ 
++def test_chunked_prefill_keeps_scheduler_blocks_after_empty_alloc_callback() -> None:
++    adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
++    adapter.kv_role = "kv_producer"
++    adapter.force_skip_save = False
++    adapter.lookup_client = SimpleNamespace(clear_lookup_status=lambda _: None)
++    adapter.config = SimpleNamespace(priority_limit=None, save_decode_cache=False)
++    adapter._num_kv_groups = 2
++    adapter._block_sizes_by_group = (128, 128)
++    adapter._compress_ratios_by_group = (1, 1)
++    adapter._sliding_window_size_by_group = None
++    adapter._state_primary_kv_group_idx = None
++    adapter._state_speculative_blocks_by_group = (0, 0)
++    adapter._lmcache_chunk_size = 256
++    adapter._discard_partial_chunks = True
++    adapter._requests_priority = {}
++    adapter._request_trackers = {}
++    adapter._unfinished_requests = {}
++    adapter._allocated_blocks = {}
++    adapter.load_specs = {}
 +
-+        def make(flags, *, pd=False, first_rank_only=False):
-+            return engine_cls(
-+                NS(
-+                    get_extra_config_value=flags.get,
-+                    enable_pd=pd,
-+                    first_rank_only=first_rank_only,
-+                    store_async=False,
-+                    store_async_max_queue_size=0,
-+                ),
-+                None,
-+                None,
-+                None,
-+                None,
-+                None,
-+            )
-+
-+        nof = {"mooncake_nof_only": True}
-+        engine = make(nof)
-+        self.assertIsNone(engine.mooncake_ndr_reader)
-+        self.assertIsNone(engine._store_queue)
-+        self.assertIsNone(engine._store_worker_thread)
-+        self.assertEqual(engine._nof_read_batch_chunks, 16)
-+        self.assertEqual(
-+            make({**nof, "mooncake_nof_read_batch_chunks": 4})._nof_read_batch_chunks, 4
++    req_id = "long-prefill"
++    step_tokens = 16384
++    first_blocks = (list(range(1, 129)), list(range(513, 641)))
++    next_blocks = (list(range(129, 257)), list(range(641, 769)))
++    prompt = list(range(3 * step_tokens))
++    request = SimpleNamespace(
++        request_id=req_id,
++        req_id=req_id,
++        num_computed_tokens=0,
++        prompt_token_ids=prompt,
++        all_token_ids=prompt,
++        sampling_params=None,
++        block_ids=first_blocks,
++    )
++    empty_blocks = SimpleNamespace(get_block_ids=lambda: ([], []))
++    adapter.update_state_after_alloc(request, 0, blocks=empty_blocks)
++    first_meta = adapter.build_connector_meta(
++        SimpleNamespace(
++            finished_req_ids=set(),
++            scheduled_new_reqs=[request],
++            scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
++            num_scheduled_tokens={req_id: step_tokens},
 +        )
-+        for flags, options in [
-+            ({}, {}),
-+            ({**nof, "mooncake_ndr_read": True}, {}),
-+            (nof, {"pd": True}),
-+            (nof, {"first_rank_only": True}),
-+        ]:
-+            with self.subTest(flags=flags, options=options):
-+                self.assertEqual(make(flags, **options)._nof_read_batch_chunks, 0)
-+        for value in (-1, True, "8"):
-+            with (
-+                self.subTest(value=value),
-+                self.assertRaisesRegex(ValueError, "nonnegative integer"),
-+            ):
-+                make({**nof, "mooncake_nof_read_batch_chunks": value})
++    )
 +
-+
-+class NDRGroupDescriptionTests(TestCase):
-+    def connector_for(
-+        self,
-+        caches,
-+        *,
-+        params=None,
-+        group=None,
-+        hints=None,
-+        shared=False,
-+        is_310p=False,
-+    ):
-+        class Format:
-+            UNDEFINED = object()
-+
-+        cls = selected_class(
-+            CONNECTOR,
-+            "VLLMPagedMemNPUConnectorV2",
-+            (
-+                "describe_ndr_groups",
-+                "requires_grouped_slot_mappings",
-+                "_ensure_mp_launch_meta_for_batch",
++    request.num_computed_tokens = step_tokens
++    second_meta = adapter.build_connector_meta(
++        SimpleNamespace(
++            finished_req_ids=set(),
++            scheduled_new_reqs=[],
++            scheduled_cached_reqs=SimpleNamespace(
++                req_ids=[req_id],
++                resumed_req_ids=set(),
++                new_block_ids=[next_blocks],
++                num_computed_tokens=[step_tokens],
 +            ),
-+            {
-+                "NDRGroup": lambda layers, packed: NS(layers=layers, packed=packed),
-+                "NDRPlane": lambda tensor, group: NS(
-+                    tensor=tensor, scheduler_group=group
-+                ),
-+                "_is_shared_storage_blob": lambda _: shared,
-+                "is_310p": lambda: is_310p,
-+                "KVCacheFormat": Format,
-+                "build_mp_launch_meta": Mock(side_effect=AssertionError("not grouped")),
-+            },
++            num_scheduled_tokens={req_id: step_tokens},
 +        )
-+        if group is None:
-+            group = NS(
-+                compress_ratio=1,
-+                physical_chunk_size=32,
-+                dtype="uint8",
-+                layer_indices=tuple(range(len(caches))),
-+            )
-+        obj = cls()
-+        obj.kvcaches = None
-+        obj.metadata = NS(
-+            chunk_size=32, kv_layer_groups_manager=NS(kv_layer_groups=[group])
-+        )
-+        obj.layout_hints = hints
-+        obj.per_group_params = [params] if params is not None else None
-+        obj.initialize_kvcaches_ptr = lambda *, kvcaches: setattr(
-+            obj, "kvcaches", kvcaches
-+        )
-+        obj._initialize_pointers = Mock()
-+        obj._scheduler_slot_group_for_npu_group = lambda *_: 0
-+        obj.kv_format = object()
-+        obj._is_mixed_format = True
-+        return obj
++    )
 +
-+    def test_keeps_singleton_and_merged_plane_shapes(self):
-+        plane = ndr_fixtures.PlaneTensor()
-+        companion = ndr_fixtures.PlaneTensor(base=2000)
-+
-+        class Merged:
-+            ndim = 5
-+            shape = (2, 4, 16, 1, 8)
-+
-+            def __getitem__(self, index):
-+                return (plane, companion)[index]
-+
-+        for entry, tensors in [(plane, (plane,)), (Merged(), (plane, companion))]:
-+            with self.subTest(tensors=tensors):
-+                worker = self.connector_for([entry])
-+                (group,) = worker.describe_ndr_groups([entry])
-+                self.assertEqual(tuple(p.tensor for p in group.layers[0]), tensors)
-+                self.assertFalse(group.packed)
-+
-+    def test_rejects_layouts_the_writer_cannot_reproduce(self):
-+        plane = ndr_fixtures.PlaneTensor()
-+        other = ndr_fixtures.PlaneTensor(shape=(4, 16, 4), strides=(64, 4, 1))
-+        other.dtype = "different"
-+        for caches, options, message in [
-+            ([plane], {"is_310p": True}, "310P"),
-+            (
-+                [plane],
-+                {"hints": {"compress_ratios_by_group": [2]}},
-+                "compressed KV groups",
-+            ),
-+            (
-+                [plane],
-+                {"hints": {"sliding_window_size_by_group": [16]}},
-+                "sliding-window",
-+            ),
-+            ([plane], {"group": NS(compress_ratio=2)}, "full uncompressed"),
-+            ([(plane,)], {"shared": True}, "shared reinterpretation"),
-+            ([NS(ndim=4)], {}, "Unsupported"),
-+            ([plane, other], {}, "different per-plane"),
-+            ([other], {}, "Mixed NDR dtypes"),
-+            (
-+                [(plane,)],
-+                {"params": {"scheduler_groups_per_plane": [0], "num_planes": 2}},
-+                "writer's pointers",
-+            ),
-+            (
-+                [(plane,)],
-+                {
-+                    "params": {
-+                        "scheduler_groups_per_plane": [0],
-+                        "num_planes": 1,
-+                        "per_plane_hidden_dim_bytes": [16],
-+                    }
-+                },
-+                "plane bytes",
-+            ),
-+        ]:
-+            with (
-+                self.subTest(message=message),
-+                self.assertRaisesRegex(ValueError, message),
-+            ):
-+                self.connector_for(caches, **options).describe_ndr_groups(caches)
-+        worker = self.connector_for([plane])
-+        worker.metadata.kv_layer_groups_manager = None
-+        with self.assertRaisesRegex(ValueError, "initialized KV layer groups"):
-+            worker.describe_ndr_groups([plane])
-+
-+    def test_initialized_layout_and_plain_slots_skip_group_launch_plan(self):
-+        worker = self.connector_for([])
-+        self.assertTrue(worker.requires_grouped_slot_mappings([]))
-+        worker._has_per_group_transfer_infra = lambda: True
-+        worker._use_grouped_slot_transfer = Mock(return_value=False)
-+        kwargs = {
-+            "filtered_slot_mappings_npu": ("filtered",),
-+            "slot_valid_prefix_by_group": (4,),
-+            "slot_mappings_by_group": ("plain",),
-+            "kvcaches": ["kv"],
-+        }
-+        worker._ensure_mp_launch_meta_for_batch([0], [4], kwargs, stream=None)
-+        worker._use_grouped_slot_transfer.assert_called_once_with(("plain",))
-+        self.assertNotIn("mp_launch_meta", kwargs)
++    (first,) = first_meta.requests
++    (second,) = second_meta.requests
++    assert first.allocated_block_ids_by_group == first_blocks
++    assert first.save_spec.can_save
++    assert second.save_spec.can_save
++    assert second.save_spec.skip_leading_tokens == step_tokens
++    for group, (prefix, tail) in enumerate(zip(first_blocks, next_blocks, strict=True)):
++        assert second.allocated_block_ids_by_group[group] == prefix + tail
++        expected = torch.arange(prefix[0] * 128, (tail[-1] + 1) * 128)
++        assert torch.equal(second.get_slot_mapping(group), expected)
 +
 +
-+class AdapterBoostKitTests(TestCase):
-+    def adapter(self, *, ndr):
-+        class Slots(list):
-+            def pin_memory(self):
-+                return self
+ def _make_record_failed_blocks_adapter(*, block_size: int = 128):
+     adapter = object.__new__(LMCacheConnectorV1ImplMultiGroup)
+     adapter._block_size = block_size
+diff --git a/tests/v1/test_npu_connector_multi_group_load.py b/tests/v1/test_npu_connector_multi_group_load.py
+index 85a80a484c597bf6a4215028545e6b06a4ec0bd3..de50c5cd874d814d1d0c0fb6aaa69a744d19e6f5 100644
+--- a/tests/v1/test_npu_connector_multi_group_load.py
++++ b/tests/v1/test_npu_connector_multi_group_load.py
+@@ -69,6 +69,46 @@ def test_start_load_kv_single_group_delegates_to_super() -> None:
+         mock_super.assert_called_once()
+ 
+ 
++def test_start_load_kv_mixed_layout_with_one_scheduler_group() -> None:
++    """Cold DDR reads require grouped slots even before NPU pointers exist."""
++    if not npu_available():
++        pytest.skip("NPU not available")
++    # First Party
++    from lmcache_ascend.v1.kv_format import KVCacheFormat
++    from lmcache_ascend.v1.npu_connector.npu_connectors import (
++        VLLMPagedMemNPUConnectorV2,
++    )
++    from lmcache_ascend.v1.slot_mapping_utils import build_filtered_slot_mappings
 +
-+            def to(self, **kwargs):
-+                return Slots(self)
++    adapter = make_ascend_adapter_for_load(num_kv_groups=1)
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=16, num_layers=2, use_mla=True
++    )
++    adapter.lmcache_engine.gpu_connector = connector
++    plane = torch.zeros(2, 4, 16)
++    adapter.kv_caches = {"layout_a": (plane,), "layout_b": (plane, plane)}
++    assert connector.kv_format == KVCacheFormat.UNDEFINED
 +
-+        class Mask(list):
-+            def __setitem__(self, key, value):
-+                if isinstance(key, slice):
-+                    value = [value] * len(self[key])
-+                super().__setitem__(key, value)
++    request = make_load_req_meta(num_kv_groups=1, primary_kv_group_idx=0)
++    request.filtered_slot_by_group, request.slot_valid_prefix_by_group = (
++        build_filtered_slot_mappings(request.slot_mappings_by_group)
++    )
++    adapter._parent._get_connector_metadata.return_value = LMCacheConnectorMetadata(
++        requests=[request]
++    )
 +
-+        self.slots = Slots([3, 4, 5, 6])
-+        self.log = Mock(spec=logging.Logger)
-+        cls = selected_class(
-+            adapter_fixtures.ADAPTER,
-+            "LMCacheAscendConnectorV1Impl",
-+            ("register_kv_caches", "wait_for_save"),
-+            {
-+                "logger": self.log,
-+                "has_multiple_scheduler_groups": lambda _: False,
-+                "sys": sys,
-+                "LMCacheConnectorMetadata": adapter_fixtures.Metadata,
-+                "torch": NS(
-+                    Tensor=Slots,
-+                    long=int,
-+                    bool=bool,
-+                    ones=lambda n, **_: Mask([True] * n),
-+                    npu=NS(Event=Mock(), stream=lambda _: nullcontext()),
-+                ),
-+                "get_pp_group": lambda: NS(is_last_rank=False),
-+            },
-+        )
-+        worker = cls()
-+        worker.config = NS(get_extra_config_value={"mooncake_ndr_read": ndr}.get)
-+        worker.kv_role = "kv_both"
-+        worker.kv_caches = {"kv": object()}
-+        worker._kv_cache_config = None
-+        worker.state_layouts = ()
-+        worker._block_size = worker._lmcache_chunk_size = 2
-+        worker.use_layerwise = worker._state_mtp = False
-+        worker._local_persist_skip = Mock(return_value=0)
-+        worker._save_state_executions = Mock()
-+        worker._replay_finished_stores_after_save = Mock()
-+        worker._pd_producer_skip_leading_tokens = lambda skip, _: skip
-+        worker._manager = NS(post_init=Mock())
-+        worker.lmcache_engine = NS(
-+            gpu_connector=NS(store_stream=None),
-+            _is_passive=lambda: False,
-+            store=Mock(),
-+            lookup_unpin=Mock(),
-+            configure_mooncake_ndr=Mock(),
-+        )
-+        return worker
++    adapter.start_load_kv(make_forward_context())
 +
-+    def test_registers_ndr_only_after_storage_post_init(self):
-+        worker = self.adapter(ndr=True)
-+        worker.kv_caches = {}
-+        order = Mock()
-+        order.attach_mock(worker._manager.post_init, "post_init")
-+        order.attach_mock(worker.lmcache_engine.configure_mooncake_ndr, "configure")
-+        kv = object()
-+        worker.register_kv_caches({"kv": kv})
-+        self.assertEqual(
-+            [call[0] for call in order.mock_calls], ["post_init", "configure"]
-+        )
-+        worker.lmcache_engine.configure_mooncake_ndr.assert_called_once_with([kv])
++    adapter.lmcache_engine.retrieve.assert_called_once()
++    kwargs = adapter.lmcache_engine.retrieve.call_args.kwargs
++    (slots,) = kwargs["slot_mappings_npu_by_group"]
++    (filtered_slots,) = kwargs["filtered_slot_mappings_npu"]
++    assert kwargs["slot_mapping"] is slots
++    assert torch.equal(slots.cpu(), request.slot_mapping)
++    assert torch.equal(filtered_slots.cpu(), request.filtered_slot_by_group[0])
++    assert kwargs["slot_valid_prefix_by_group"] is request.slot_valid_prefix_by_group
 +
-+    def test_save_preserves_scheduler_slots_and_skips_ndr_backfill(self):
-+        for ndr in (False, True):
-+            with self.subTest(ndr=ndr):
-+                worker = self.adapter(ndr=ndr)
-+                req = NS(
-+                    req_id="req",
-+                    token_ids=[1, 2, 3, 4],
-+                    save_spec=NS(can_save=True, skip_leading_tokens=2),
-+                    primary_kv_group_idx=0,
-+                    num_kv_groups=1,
-+                    get_slot_mapping=lambda _: self.slots,
-+                    filtered_slot_by_group=None,
-+                    slot_valid_prefix_by_group=None,
-+                    is_last_prefill=True,
-+                    disagg_spec=None,
-+                    request_configs=None,
-+                )
-+                worker._parent = NS(
-+                    _get_connector_metadata=lambda req=req: adapter_fixtures.Metadata(
-+                        requests=[req]
-+                    )
-+                )
-+                worker.wait_for_save()
-+                self.log.exception.assert_not_called()
-+                worker.lmcache_engine.store.assert_called_once()
-+                args = worker.lmcache_engine.store.call_args.kwargs
-+                self.assertEqual(args["slot_mappings_by_group"], (self.slots,))
-+                self.assertEqual(args["slot_mappings_npu_by_group"], (self.slots,))
-+                self.assertEqual(args["offset"], 2 if ndr else 0)
-+                self.assertEqual(args["mask"], [(not ndr), (not ndr), True, True])
-+                if ndr:
-+                    worker._local_persist_skip.assert_not_called()
-+                else:
-+                    worker._local_persist_skip.assert_called_once_with(
-+                        req, req.token_ids
-+                    )
-diff --git a/tests/v1/test_boostkit_host_coverage.py b/tests/v1/test_boostkit_host_coverage.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..fb5b0c50ed4f6d611c485eaa389e935e5e3c67b3
---- /dev/null
-+++ b/tests/v1/test_boostkit_host_coverage.py
-@@ -0,0 +1,32 @@
-+# SPDX-License-Identifier: Apache-2.0
-+"""Include BoostKit host regressions in the regular NPU pytest coverage run."""
 +
-+import unittest
-+from pathlib import Path
+ def test_start_load_kv_skips_requests_without_load_spec() -> None:
+     if not npu_available():
+         pytest.skip("NPU not available")
+diff --git a/tests/v1/test_npu_connector_utils.py b/tests/v1/test_npu_connector_utils.py
+index c1ff1034e8a99be5cd2c0de15c9a0d8d01c52e92..9e2d3fe375333c0d4f9ddab9e5221efb09be8920 100644
+--- a/tests/v1/test_npu_connector_utils.py
++++ b/tests/v1/test_npu_connector_utils.py
+@@ -4,11 +4,20 @@
+ # Future
+ from __future__ import annotations
+ 
++# Standard
++from types import SimpleNamespace
 +
+ # Third Party
 +import pytest
-+
-+
-+@pytest.mark.parametrize(
-+    "test_name",
-+    [
-+        "test_boostkit_diff_paths",
-+        "test_kv_layout_host",
-+        "test_mooncake_engine_host",
-+        "test_mooncake_ndr_host",
-+        "test_soc_detection_host",
-+        (
-+            "test_gdn_mm_bypass.MultimodalBypassTest."
-+            "test_consumer_with_async_store_config_does_not_report_send_ack"
-+        ),
-+    ],
+ import torch
+ 
+ # First Party
+-from lmcache_ascend.v1.npu_connector.npu_connectors import VLLMPagedMemNPUConnectorV2
++from lmcache_ascend.v1.kv_format import KVCacheFormat, MultiPlaneBundle
++from lmcache_ascend.v1.npu_connector.npu_connectors import (
++    VLLMPagedMemNPUConnectorV2,
++    _derive_group_params,
++    _pointers_for_entry,
 +)
-+def test_boostkit_host_suite(monkeypatch, test_name):
-+    host = Path(__file__).resolve().parents[1] / "host"
-+    monkeypatch.syspath_prepend(str(host))
-+    suite = unittest.TestLoader().loadTestsFromName(test_name)
-+    result = unittest.TestResult()
-+    suite.run(result)
-+    assert result.testsRun, f"No host tests collected for {test_name}"
-+    errors = result.errors + result.failures
-+    assert not errors, "\n\n".join(f"{case}\n{detail}" for case, detail in errors)
+ from lmcache_ascend.v1.npu_connector.utils import (
+     _maybe_permute,
+     permute_kv_caches_to_contiguous,
+@@ -47,3 +56,80 @@ def test_initialize_kvcaches_ptr_uses_ascend_permute() -> None:
+     connector.initialize_kvcaches_ptr(kvcaches=kv)
+     assert connector.kvcaches is not None
+     assert len(connector.kvcaches) == 1
++
++
++@pytest.mark.parametrize("width", [129, 656])
++def test_singleton_tuple_preserves_plane_and_writer_bytes(width: int) -> None:
++    """GLM single-plane groups keep one pointer and the full token payload."""
++    plane = torch.zeros((2, 4, 1, width), dtype=torch.float8_e4m3fn, device="cpu")
++    result = permute_kv_caches_to_contiguous([(plane,)])
++    assert isinstance(result[0], tuple)
++    assert len(result[0]) == 1
++    actual = result[0][0]
++    assert actual.data_ptr() == plane.data_ptr()
++    assert actual.shape == plane.shape
++    assert actual.dtype == plane.dtype
++    fmt = KVCacheFormat.detect(result, use_mla=True)
++    assert fmt == KVCacheFormat.SEPARATE_KV
++    assert _pointers_for_entry(result[0], fmt) == [plane.data_ptr()]
++    assert _pointers_for_entry(result[0], fmt, multi_plane=True) == [plane.data_ptr()]
++    params = _derive_group_params(
++        result[0], fmt, SimpleNamespace(nb=2, bs=4, kv_size=1)
++    )
++    assert params["num_planes"] == 1
++    assert params["per_plane_hidden_dim_bytes"] == [width * plane.element_size()]
++
++
++def test_singleton_pool_view_preserves_offset_and_stride() -> None:
++    backing = torch.zeros((3, 6, 1, 8), device="cpu")
++    plane = backing[1:, :4]
++    result = permute_kv_caches_to_contiguous([(plane,)])[0][0]
++    assert result.data_ptr() == plane.data_ptr()
++    assert result.storage_offset() == plane.storage_offset()
++    assert result.stride() == plane.stride()
++    assert result.shape == plane.shape
++
++
++def test_singleton_fix_preserves_c8_bundle_tag_and_scale() -> None:
++    indexer = torch.zeros((2, 4, 1, 128), dtype=torch.int8, device="cpu")
++    scale = torch.zeros((2, 4, 1, 1), dtype=torch.float32, device="cpu")
++    result = permute_kv_caches_to_contiguous([MultiPlaneBundle((indexer, scale))])[0]
++    assert isinstance(result, MultiPlaneBundle)
++    assert len(result) == 2
++    assert [t.data_ptr() for t in result] == [indexer.data_ptr(), scale.data_ptr()]
++    assert [t.dtype for t in result] == [torch.int8, torch.float32]
++
++
++@pytest.mark.parametrize("entry", [(), (None,)])
++def test_invalid_single_plane_entries_remain_rejected(entry: tuple) -> None:
++    with pytest.raises(ValueError):
++        permute_kv_caches_to_contiguous([entry])
++
++
++def test_singleton_group_initializes_ndr_planes_on_npu() -> None:
++    """Exercise real pointer initialization and NDR descriptors when NPU is available."""
++    if not hasattr(torch, "npu") or not torch.npu.is_available():
++        pytest.skip("Ascend NPU is required")
++    connector = VLLMPagedMemNPUConnectorV2(
++        hidden_dim_size=656, num_layers=1, use_gpu=False, use_mla=True
++    )
++    plane = torch.zeros((2, 4, 1, 656), dtype=torch.float16, device="npu")
++    group = SimpleNamespace(
++        layer_indices=[0],
++        shape_desc=SimpleNamespace(nb=2, bs=4, kv_size=1, block_stride_elems=0),
++        dtype=plane.dtype,
++        compress_ratio=1,
++        physical_chunk_size=4,
++    )
++    connector.metadata = SimpleNamespace(
++        chunk_size=4,
++        kv_layer_groups_manager=SimpleNamespace(kv_layer_groups=[group]),
++    )
++    groups = connector.describe_ndr_groups([(plane,)])
++    assert connector.kv_size == 1
++    assert connector.kv_cache_pointers.tolist() == [plane.data_ptr()]
++    assert len(groups) == 1
++    assert len(groups[0].layers[0]) == 1
++    ndr_plane = groups[0].layers[0][0]
++    assert ndr_plane.tensor.data_ptr() == plane.data_ptr()
++    assert ndr_plane.token_bytes == 656 * plane.element_size()
+diff --git a/tests/v1/test_state_integration.py b/tests/v1/test_state_integration.py
+index f68ae802754934a549a5bc0c162005e7257bfe74..7cb157f2b502ee4073ae5458fa475fb69e129bf4 100644
+--- a/tests/v1/test_state_integration.py
++++ b/tests/v1/test_state_integration.py
+@@ -214,6 +214,7 @@ def _load_worker(monkeypatch, ret_mask=None):
+     worker._manager = SimpleNamespace(lmcache_engine=engine)
+     worker._failed_state_loads = set()
+     worker._finished_state_loads = set()
++    worker.kv_role = "kv_both"
+     worker.state_layouts = (layout,)
+     worker.state_kv_caches = {"gdn": runtime}
+     worker._lmcache_chunk_size = 16
